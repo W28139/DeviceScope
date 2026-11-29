@@ -1,5 +1,7 @@
 # 客户端核心库：网络层，供 UI 和测试共用
 add_library(devicescope_client_core STATIC
+    src/core/TelemetryQueue.cpp
+    src/core/TelemetryQueue.h
     src/network/ConnectionWorker.cpp
     src/network/ConnectionWorker.h
     src/network/NetworkClient.cpp
@@ -21,6 +23,29 @@ target_link_libraries(devicescope_client_core
 
 devicescope_set_warnings(devicescope_client_core)
 
+# 存储库：SQLite 持久化，与网络层解耦，便于独立测试
+add_library(devicescope_storage STATIC
+    src/storage/StorageClient.cpp
+    src/storage/StorageClient.h
+    src/storage/StorageWorker.cpp
+    src/storage/StorageWorker.h
+)
+
+target_include_directories(devicescope_storage
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(devicescope_storage
+    PUBLIC
+        Qt6::Core
+        Qt6::Sql
+        devicescope_proto
+        devicescope_client_core  # 复用 TelemetryQueue（存储专用队列）
+)
+
+devicescope_set_warnings(devicescope_storage)
+
 # 桌面客户端：现在只有连接骨架，业务页在步骤 7–12 填充
 add_executable(devicescope_client
     src/app/main.cpp
@@ -39,6 +64,7 @@ target_link_libraries(devicescope_client
     PRIVATE
         Qt6::Widgets
         devicescope_client_core
+        devicescope_storage
 )
 
 if(WIN32)

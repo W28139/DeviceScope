@@ -133,6 +133,7 @@ private slots:
     void versionMismatchRejected();
     void heartbeatEcho();
     void commandsChangeState();
+    void rejectsInvalidCommands();
     void telemetryRate();
     void unknownTypeIgnored();
     void alarmHysteresis();
@@ -244,6 +245,53 @@ void SimulatorTest::commandsChangeState()
     QVERIFY(sendCommand(CommandId::Reset));
     QVERIFY(waitForAck(CommandId::Reset));
     QVERIFY(waitForTelemetryState(socket, decoder, DeviceState::Idle, telemetry));
+}
+
+void SimulatorTest::rejectsInvalidCommands()
+{
+    SimulatorServer server(makeConfig(20));
+    QVERIFY(server.listen());
+
+    QTcpSocket socket;
+    StreamDecoder decoder;
+    QVERIFY(connectAndHandshake(server, socket, decoder));
+
+    quint32 requestId = 51;
+    const auto sendCommand = [&](CommandId commandId) {
+        const auto payload = encodeCommand(Command{commandId, 0});
+        return payload.hasValue()
+               && sendFrame(socket, MessageType::Command, requestId++, payload.value());
+    };
+
+    const auto waitForAck = [&](CommandId expected, AckResult expectedResult,
+                                const QString &expectedText) {
+        DecodedMessage message;
+        if (!waitForMessage(socket, decoder, MessageType::CommandAck, message)) {
+            return false;
+        }
+        const auto ack = decodeCommandAck(message.payload);
+        return ack.hasValue() && ack.value().commandId == expected
+               && ack.value().result == expectedResult
+               && ack.value().message == expectedText;
+    };
+
+    // 空闲 -> 运行：允许
+    QVERIFY(sendCommand(CommandId::Start));
+    QVERIFY(waitForAck(CommandId::Start, AckResult::Ok, QStringLiteral("已启动")));
+
+    // 已在运行，再次启动被拒绝
+    QVERIFY(sendCommand(CommandId::Start));
+    QVERIFY(waitForAck(CommandId::Start, AckResult::Rejected,
+                       QStringLiteral("设备已在运行")));
+
+    // 运行 -> 停止：允许
+    QVERIFY(sendCommand(CommandId::Stop));
+    QVERIFY(waitForAck(CommandId::Stop, AckResult::Ok, QStringLiteral("已停止")));
+
+    // 已停止，再次停止被拒绝
+    QVERIFY(sendCommand(CommandId::Stop));
+    QVERIFY(waitForAck(CommandId::Stop, AckResult::Rejected,
+                       QStringLiteral("设备未运行")));
 }
 
 void SimulatorTest::telemetryRate()

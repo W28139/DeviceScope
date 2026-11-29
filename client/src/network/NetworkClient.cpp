@@ -8,11 +8,12 @@ namespace devicescope::client {
 
 NetworkClient::NetworkClient(QObject *parent)
     : QObject(parent)
-    , m_worker(new ConnectionWorker)
+    , m_worker(new ConnectionWorker(&m_telemetry, &m_storageTelemetry))
 {
     qRegisterMetaType<ConnectionState>("devicescope::client::ConnectionState");
     qRegisterMetaType<devicescope::protocol::CommandId>("devicescope::protocol::CommandId");
     qRegisterMetaType<devicescope::protocol::AckResult>("devicescope::protocol::AckResult");
+    qRegisterMetaType<devicescope::protocol::Alarm>("devicescope::protocol::Alarm");
 
     m_worker->moveToThread(&m_thread);
 
@@ -36,10 +37,16 @@ NetworkClient::NetworkClient(QObject *parent)
             &NetworkClient::connectionError);
     connect(m_worker, &ConnectionWorker::statsChanged, this,
             &NetworkClient::statsChanged);
+    connect(m_worker, &ConnectionWorker::alarmReceived, this,
+            &NetworkClient::alarmReceived);
     connect(m_worker, &ConnectionWorker::commandSent, this, &NetworkClient::commandSent);
     connect(m_worker, &ConnectionWorker::commandAcknowledged, this,
             &NetworkClient::commandAcknowledged);
     connect(m_worker, &ConnectionWorker::commandFailed, this, &NetworkClient::commandFailed);
+    connect(m_worker, &ConnectionWorker::commandTimedOut, this,
+            &NetworkClient::commandTimedOut);
+    connect(m_worker, &ConnectionWorker::reconnectScheduled, this,
+            &NetworkClient::reconnectScheduled);
 
     m_thread.setObjectName(QStringLiteral("NetworkThread"));
     m_thread.start();
