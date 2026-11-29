@@ -2,6 +2,7 @@
 
 #include "network/ConnectionState.h"
 
+#include "devicescope/protocol/Message.h"
 #include "devicescope/protocol/Protocol.h"
 #include "devicescope/protocol/StreamDecoder.h"
 
@@ -43,6 +44,7 @@ signals:
     void commandFailed(quint32 requestId, const QString &reason);
     void commandTimedOut(quint32 requestId);
     void reconnectScheduled(int attempt, int delayMs); // 已安排下一次自动重连
+    void alarmReceived(const devicescope::protocol::Alarm &alarm); // 收到报警事件（产生或清除）
 
 private:
     // 已发送、等待 COMMAND_ACK 的命令。
@@ -62,6 +64,7 @@ private:
     void onSocketError();  // socket 错误回调
     quint32 nextRequestId(); // 生成下一个请求 ID
     void handleTelemetry(const devicescope::protocol::DecodedMessage &message); // 解码遥测并入队
+    void handleAlarm(const devicescope::protocol::DecodedMessage &message); // 解码报警并上报
     void handleCommandAck(const devicescope::protocol::DecodedMessage &message); // 处理命令 ACK
     void scanPending(); // 扫描待处理命令，处理超时
     void resetSession(); // 结束会话：未完成命令标失败、清空解包器和定时器

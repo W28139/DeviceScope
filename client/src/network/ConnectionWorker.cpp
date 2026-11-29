@@ -357,6 +357,21 @@ void ConnectionWorker::handleTelemetry(const DecodedMessage &message)
     m_telemetry->push(telemetry.value());
 }
 
+// 解码 ALARM 并通过信号上报 UI；报警不经过遥测队列，不受丢弃策略影响。
+void ConnectionWorker::handleAlarm(const DecodedMessage &message)
+{
+    if (m_state != ConnectionState::Connected) {
+        return;
+    }
+
+    const auto alarm = decodeAlarm(message.payload);
+    if (!alarm.hasValue()) {
+        qWarning() << "ALARM 解析失败";
+        return;
+    }
+    emit alarmReceived(alarm.value());
+}
+
 // 处理服务端返回的 COMMAND_ACK，与 sendCommand() 中登记的 pending 记录闭环
 void ConnectionWorker::handleCommandAck(const DecodedMessage &message)
 {
@@ -557,6 +572,8 @@ void ConnectionWorker::onReadyRead()
                 handleCommandAck(message);  // 按 requestId 匹配命令响应
             } else if (message.header.type == MessageType::Telemetry) {
                 handleTelemetry(message);   // 解码遥测并入队，由 UI 定时批量取出
+            } else if (message.header.type == MessageType::Alarm) {
+                handleAlarm(message);       // 解码报警并通过信号上报
             }
             continue;  // 继续解下一帧（可能还有粘包）
         }

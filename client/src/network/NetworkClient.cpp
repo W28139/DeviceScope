@@ -13,6 +13,7 @@ NetworkClient::NetworkClient(QObject *parent)
     qRegisterMetaType<ConnectionState>("devicescope::client::ConnectionState");
     qRegisterMetaType<devicescope::protocol::CommandId>("devicescope::protocol::CommandId");
     qRegisterMetaType<devicescope::protocol::AckResult>("devicescope::protocol::AckResult");
+    qRegisterMetaType<devicescope::protocol::Alarm>("devicescope::protocol::Alarm");
 
     m_worker->moveToThread(&m_thread);
 
@@ -36,6 +37,8 @@ NetworkClient::NetworkClient(QObject *parent)
             &NetworkClient::connectionError);
     connect(m_worker, &ConnectionWorker::statsChanged, this,
             &NetworkClient::statsChanged);
+    connect(m_worker, &ConnectionWorker::alarmReceived, this,
+            &NetworkClient::alarmReceived);
     connect(m_worker, &ConnectionWorker::commandSent, this, &NetworkClient::commandSent);
     connect(m_worker, &ConnectionWorker::commandAcknowledged, this,
             &NetworkClient::commandAcknowledged);

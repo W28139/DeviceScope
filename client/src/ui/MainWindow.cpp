@@ -5,8 +5,10 @@
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
+#include <QtCore/QDebug>
 #include <QtCore/QTimer>
 #include <QtCore/QVariant>
+#include <QtGui/QColor>
 #include <QtWidgets/QAbstractItemView>
 #include <QtWidgets/QFormLayout>
 #include <QtWidgets/QGroupBox>
@@ -35,6 +37,7 @@ constexpr int kMaxDrainPerTick = 200;    // 单次最多取出的样本数，避
 constexpr int kMaxRows = 200;            // 表格保留的最近遥测条数
 constexpr int kMaxCommandRows = 200;     // 命令历史最多保留的条数
 constexpr qint64 kCommandTimeoutMs = 3000; // 与网络层默认命令超时保持一致，仅用于文案
+constexpr int kMaxAlarmHistoryRows = 500; // 报警历史最多保留的条数
 
 // 把状态字段转为文字，方便显示
 QString deviceStateText(devicescope::protocol::DeviceState state)
@@ -87,6 +90,41 @@ QString ackResultText(devicescope::protocol::AckResult result)
     return QObject::tr("未知");
 }
 
+// 报警等级名称
+QString severityText(devicescope::protocol::AlarmSeverity severity)
+{
+    switch (severity) {
+    case devicescope::protocol::AlarmSeverity::Info:
+        return QObject::tr("提示");
+    case devicescope::protocol::AlarmSeverity::Warning:
+        return QObject::tr("警告");
+    case devicescope::protocol::AlarmSeverity::Critical:
+        return QObject::tr("严重");
+    }
+    return QObject::tr("未知");
+}
+
+// 报警等级颜色：在白色背景上保持足够对比度
+QColor severityColor(devicescope::protocol::AlarmSeverity severity)
+{
+    switch (severity) {
+    case devicescope::protocol::AlarmSeverity::Info:
+        return QColor(0x15, 0x65, 0xC0);   // 蓝色
+    case devicescope::protocol::AlarmSeverity::Warning:
+        return QColor(0xB2, 0x6A, 0x00);   // 琥珀色
+    case devicescope::protocol::AlarmSeverity::Critical:
+        return QColor(0xC6, 0x28, 0x28);   // 红色
+    }
+    return QColor(Qt::black);
+}
+
+// 报警事件状态名称
+QString alarmStateText(devicescope::protocol::AlarmState state)
+{
+    return state == devicescope::protocol::AlarmState::Raised ? QObject::tr("产生")
+                                                              : QObject::tr("清除");
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
@@ -129,6 +167,8 @@ MainWindow::MainWindow(QWidget *parent)
             [this](quint64 receivedFrames) {
                 m_statsLabel->setText(tr("收包: %1").arg(receivedFrames));
             });
+    connect(m_network, &NetworkClient::alarmReceived, this,
+            &MainWindow::onAlarmReceived);
 
     // 定时批量取遥测：网络线程只负责入队，UI 线程每 50 ms 刷新一次。
     m_refreshTimer = new QTimer(this);
@@ -171,16 +211,16 @@ void MainWindow::setupUi()
     barLayout->addWidget(m_stateLabel);
     layout->addWidget(connectionBar);
 
-    // 中部标签页：实时监控已实现，其余步骤 8–12 填充
+    // 中部标签页：实时监控、报警已实现，其余步骤 10–12 填充
     auto *tabs = new QTabWidget(central);
     tabs->addTab(createRealtimeTab(), tr("实时监控"));
+    tabs->addTab(createAlarmTab(), tr("报警"));
 
     const auto addPlaceholder = [tabs](const QString &title, const QString &text) {
         auto *label = new QLabel(text, tabs);
         label->setAlignment(Qt::AlignCenter);
         tabs->addTab(label, title);
     };
-    addPlaceholder(tr("报警"), tr("步骤 9 实现"));
     addPlaceholder(tr("历史"), tr("步骤 11 实现"));
     addPlaceholder(tr("日志"), tr("步骤 12 实现"));
     layout->addWidget(tabs, 1);
@@ -288,6 +328,53 @@ QWidget *MainWindow::createRealtimeTab()
     return tab;
 }
 
+QWidget *MainWindow::createAlarmTab()
+{
+    auto *tab = new QWidget;
+
+    // ---------- 活动报警 ----------
+    auto *activeLabel = new QLabel(tr("活动报警"), tab);
+    m_activeAlarmTable = new QTableWidget(0, 4, tab);
+    m_activeAlarmTable->setHorizontalHeaderLabels(
+        {tr("时间"), tr("代码"), tr("等级"), tr("消息")});
+
+    // ---------- 报警历史 ----------
+    auto *historyLabel = new QLabel(tr("报警历史"), tab);
+    m_alarmHistoryTable = new QTableWidget(0, 5, tab);
+    m_alarmHistoryTable->setHorizontalHeaderLabels(
+        {tr("时间"), tr("代码"), tr("等级"), tr("消息"), tr("状态")});
+
+    for (QTableWidget *table : {m_activeAlarmTable, m_alarmHistoryTable}) {
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        table->horizontalHeader()->setHighlightSections(false);
+        table->verticalHeader()->setVisible(false);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->setAlternatingRowColors(true);
+        table->setShowGrid(false);
+    }
+    // 消息列占满剩余空间，其余列按内容压缩
+    auto *activeHeader = m_activeAlarmTable->horizontalHeader();
+    for (int column : {0, 1, 2}) {
+        activeHeader->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+    }
+    activeHeader->setSectionResizeMode(3, QHeaderView::Stretch);
+
+    auto *historyHeader = m_alarmHistoryTable->horizontalHeader();
+    for (int column : {0, 1, 2, 4}) {
+        historyHeader->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+    }
+    historyHeader->setSectionResizeMode(3, QHeaderView::Stretch);
+
+    auto *layout = new QVBoxLayout(tab);
+    layout->addWidget(activeLabel);
+    layout->addWidget(m_activeAlarmTable, 1);
+    layout->addWidget(historyLabel);
+    layout->addWidget(m_alarmHistoryTable, 2);
+    return tab;
+}
+
 void MainWindow::onConnectClicked()
 {
     const QString host = m_hostEdit->text().trimmed();
@@ -391,6 +478,7 @@ void MainWindow::updateForState(devicescope::client::ConnectionState state)
     m_currentState = state;
     if (state != ConnectionState::Connected) {
         m_commandInFlight = false;  // 非连接态不可能再有命令在途
+        clearActiveAlarms();        // 报警属于会话状态，断开即失效；历史保留
     }
 
     switch (state) {
@@ -603,4 +691,120 @@ void MainWindow::trimCommandRows()
             --it.value();
         }
     }
+}
+
+// 收到报警：按 alarmId 去重 -> 记历史 -> 活动列表增删 -> 日志/状态栏提示
+void MainWindow::onAlarmReceived(const devicescope::protocol::Alarm &alarm)
+{
+    using devicescope::protocol::AlarmState;
+
+    // 去重：同一 alarmId 的同一状态重复上报只处理一次。
+    const auto it = m_lastAlarmStates.constFind(alarm.alarmId);
+    if (it != m_lastAlarmStates.constEnd() && it.value() == alarm.state) {
+        return;
+    }
+    m_lastAlarmStates.insert(alarm.alarmId, alarm.state);  // 记住该 alarmId 的最新状态
+
+    appendAlarmHistoryRow(alarm);  // 所有事件都进历史表(产生、消除等所有警告)
+
+    // 产生Alarm的时间
+    if (alarm.state == AlarmState::Raised) {
+        addActiveAlarmRow(alarm);  // 触发：加入活动列表
+        qInfo() << "alarm raised: id" << alarm.alarmId << "code" << alarm.code
+                << alarm.message;
+        statusBar()->showMessage(
+            tr("报警：%1（代码 %2，%3）")
+                .arg(alarm.message)
+                .arg(alarm.code)
+                .arg(severityText(alarm.severity)),
+            5000);
+    } 
+    else {
+        removeActiveAlarmRow(alarm.alarmId);  // 解除：从活动列表移除
+        qInfo() << "alarm cleared: id" << alarm.alarmId << "code" << alarm.code
+                << alarm.message;
+        statusBar()->showMessage(tr("报警解除：%1").arg(alarm.message), 5000);
+    }
+}
+
+// 在活动报警表末尾追加一行，并记录 alarmId -> 行号映射
+void MainWindow::addActiveAlarmRow(const devicescope::protocol::Alarm &alarm)
+{
+    if (m_activeAlarmRows.contains(alarm.alarmId)) {
+        return;  // 理论上不会发生，去重已在 onAlarmReceived 完成
+    }
+
+    const int row = m_activeAlarmTable->rowCount();
+    m_activeAlarmTable->insertRow(row);
+
+    // 严重等级和消息按等级上色，便于一眼区分
+    auto *severityItem = new QTableWidgetItem(severityText(alarm.severity));
+    auto *messageItem = new QTableWidgetItem(alarm.message);
+    severityItem->setForeground(severityColor(alarm.severity));
+    messageItem->setForeground(severityColor(alarm.severity));
+
+    m_activeAlarmTable->setItem(row, 0,
+                                new QTableWidgetItem(formatTimestamp(alarm.timestampMs)));
+    m_activeAlarmTable->setItem(row, 1, new QTableWidgetItem(QString::number(alarm.code)));
+    m_activeAlarmTable->setItem(row, 2, severityItem);
+    m_activeAlarmTable->setItem(row, 3, messageItem);
+
+    m_activeAlarmRows.insert(alarm.alarmId, row);  // 记住行号，解除时用
+    m_activeAlarmTable->scrollToBottom();
+}
+
+// 按 alarmId 删除活动报警行，并修正其后所有行的行号映射
+void MainWindow::removeActiveAlarmRow(quint32 alarmId)
+{
+    const auto it = m_activeAlarmRows.find(alarmId);
+    if (it == m_activeAlarmRows.end()) {
+        return;  // 没有对应活动行（例如从未 raise 过）
+    }
+
+    const int row = it.value();              // 先取出该 alarmId 对应的行号（erase 后 it 就失效了）
+    m_activeAlarmRows.erase(it);             // 从映射里移除这条记录，防止后续再按 alarmId 找到已删的行
+    m_activeAlarmTable->removeRow(row);      // 再从表格里真正删掉这一行
+
+    // 删除行后，后续行的行号整体前移。
+    for (auto remaining = m_activeAlarmRows.begin(); remaining != m_activeAlarmRows.end();
+         ++remaining) {
+        if (remaining.value() > row) {
+            --remaining.value();
+        }
+    }
+}
+
+// 在历史报警表末尾追加一行；超限时删最旧行，保持内存有界
+void MainWindow::appendAlarmHistoryRow(const devicescope::protocol::Alarm &alarm)
+{
+    const int row = m_alarmHistoryTable->rowCount();
+    m_alarmHistoryTable->insertRow(row);
+
+    auto *severityItem = new QTableWidgetItem(severityText(alarm.severity));
+    auto *messageItem = new QTableWidgetItem(alarm.message);
+    severityItem->setForeground(severityColor(alarm.severity));
+    messageItem->setForeground(severityColor(alarm.severity));
+
+    m_alarmHistoryTable->setItem(row, 0,
+                                 new QTableWidgetItem(formatTimestamp(alarm.timestampMs)));
+    m_alarmHistoryTable->setItem(row, 1, new QTableWidgetItem(QString::number(alarm.code)));
+    m_alarmHistoryTable->setItem(row, 2, severityItem);
+    m_alarmHistoryTable->setItem(row, 3, messageItem);
+    m_alarmHistoryTable->setItem(row, 4, new QTableWidgetItem(alarmStateText(alarm.state)));
+
+    // 历史无限增长没有意义，超出上限时删最旧事件。
+    while (m_alarmHistoryTable->rowCount() > kMaxAlarmHistoryRows) {
+        m_alarmHistoryTable->removeRow(0);
+    }
+    m_alarmHistoryTable->scrollToBottom();
+}
+
+// 清空活动报警与去重状态（重连/新会话时调用）
+void MainWindow::clearActiveAlarms()
+{
+    if (m_activeAlarmTable != nullptr) {
+        m_activeAlarmTable->setRowCount(0);  // 清表格
+    }
+    m_activeAlarmRows.clear();   // 清行号映射
+    m_lastAlarmStates.clear();   // 新会话的 alarmId 可能重复使用，去重状态必须重置
 }

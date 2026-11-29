@@ -117,6 +117,15 @@ public:
         }
     }
 
+    // 主动下发一条报警事件（产生或清除）。
+    void sendAlarm(const Alarm &alarm)
+    {
+        const auto payload = encodeAlarm(alarm);
+        if (payload.hasValue()) {
+            sendFrame(MessageType::Alarm, kFlagNone, 0, payload.value());
+        }
+    }
+
 private:
     struct Request {
         quint32 requestId = 0;
@@ -216,6 +225,7 @@ private slots:
     void pendingCommandFailsOnDisconnect();
     void staleAckAfterReconnectIsIgnored();
     void commandWhileDisconnectedFails();
+    void alarmSignalDelivered();
 };
 
 void ClientNetworkTest::connectAndDisconnectCycles()
@@ -636,6 +646,43 @@ void ClientNetworkTest::commandWhileDisconnectedFails()
     QVERIFY(failedSpy.last().at(0).toUInt() != 0);
     QCOMPARE(failedSpy.last().at(1).toString(), QStringLiteral("未连接"));
     QCOMPARE(ackSpy.count(), 0);
+}
+
+void ClientNetworkTest::alarmSignalDelivered()
+{
+    TestStubServer server;
+    QVERIFY(server.listen());
+
+    NetworkClient client;
+    QSignalSpy stateSpy(&client, &NetworkClient::connectionStateChanged);
+    QSignalSpy alarmSpy(&client, &NetworkClient::alarmReceived);
+
+    client.connectToHost(QStringLiteral("127.0.0.1"), server.port());
+    QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(lastState(stateSpy)),
+                              static_cast<int>(ConnectionState::Connected), 3000);
+
+    const Alarm raised{9, 1001, AlarmSeverity::Critical, 123456, AlarmState::Raised,
+                       QStringLiteral("温度过高")};
+    server.sendAlarm(raised);
+    QTRY_COMPARE_WITH_TIMEOUT(alarmSpy.count(), 1, 3000);
+
+    const auto received = alarmSpy.last().at(0).value<Alarm>();
+    QCOMPARE(received.alarmId, quint32(9));
+    QCOMPARE(received.code, quint16(1001));
+    QCOMPARE(static_cast<int>(received.severity), static_cast<int>(AlarmSeverity::Critical));
+    QCOMPARE(received.timestampMs, quint64(123456));
+    QCOMPARE(static_cast<int>(received.state), static_cast<int>(AlarmState::Raised));
+    QCOMPARE(received.message, QStringLiteral("温度过高"));
+
+    const Alarm cleared{9, 1001, AlarmSeverity::Critical, 124000, AlarmState::Cleared,
+                        QStringLiteral("温度恢复正常")};
+    server.sendAlarm(cleared);
+    QTRY_COMPARE_WITH_TIMEOUT(alarmSpy.count(), 2, 3000);
+
+    const auto receivedClear = alarmSpy.last().at(0).value<Alarm>();
+    QCOMPARE(receivedClear.alarmId, quint32(9));
+    QCOMPARE(static_cast<int>(receivedClear.state), static_cast<int>(AlarmState::Cleared));
+    QCOMPARE(receivedClear.message, QStringLiteral("温度恢复正常"));
 }
 
 QTEST_GUILESS_MAIN(ClientNetworkTest)

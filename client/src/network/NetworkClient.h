@@ -3,6 +3,7 @@
 #include "network/ConnectionState.h"
 
 #include "core/TelemetryQueue.h"
+#include "devicescope/protocol/Message.h"
 #include "devicescope/protocol/Protocol.h"
 
 #include <QtCore/QObject>
@@ -33,6 +34,7 @@ signals:
     void handshakeSucceeded(quint16 deviceId, const QString &deviceName);   // HELLO 握手成功，带回设备身份
     void connectionError(const QString &message);       // 网络/协议错误，供 UI 提示
     void statsChanged(quint64 receivedFrames);          // 统计更新：已接收帧数
+    void alarmReceived(const devicescope::protocol::Alarm &alarm); // 收到报警事件（产生或清除）
     void commandSent(quint32 requestId, devicescope::protocol::CommandId commandId);  // 命令已发出
     void commandAcknowledged(quint32 requestId, devicescope::protocol::CommandId commandId,
                              devicescope::protocol::AckResult result, const QString &message,

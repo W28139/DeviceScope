@@ -106,3 +106,6 @@ Result<QByteArray> encodeError(const Error &message);
 Result<Error> decodeError(QByteArrayView payload);
 
 } // namespace devicescope::protocol
+
+// ALARM 会随信号跨线程传递，需要注册为 metatype。
+Q_DECLARE_METATYPE(devicescope::protocol::Alarm)

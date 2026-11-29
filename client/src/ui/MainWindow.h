@@ -33,6 +33,7 @@ private:
     // ---------- 初始化 ----------
     void setupUi();                     // 搭建界面骨架（调用下面的 createXxxTab 等）
     QWidget *createRealtimeTab();       // 创建“实时数据”页，返回页面对应 QWidget
+    QWidget *createAlarmTab();          // 创建“报警”页：活动报警 + 报警历史
 
     // ---------- 交互槽函数 ----------
     void onConnectClicked();            // “连接”按钮：读取 host/port 并请求连接
@@ -57,6 +58,13 @@ private:
     void updateCommandRow(quint32 requestId, const QString &status, const QString &latency,
                           const QString &message);                     // 按 requestId 更新历史行
     void trimCommandRows();                                            // 限制命令历史行数
+
+    // ---------- 报警展示 ----------
+    void onAlarmReceived(const devicescope::protocol::Alarm &alarm);   // 处理一条报警事件
+    void clearActiveAlarms();                                          // 清空活动报警（断开时）
+    void addActiveAlarmRow(const devicescope::protocol::Alarm &alarm); // 活动报警表新增一行
+    void removeActiveAlarmRow(quint32 alarmId);                        // 按 alarmId 移除活动行
+    void appendAlarmHistoryRow(const devicescope::protocol::Alarm &alarm); // 历史表追加事件
 
     // ---------- 业务对象（非拥有/外部注入） ----------
     devicescope::client::NetworkClient *m_network = nullptr;   // 网络客户端：连接/断开入口
@@ -93,6 +101,12 @@ private:
     bool m_commandInFlight = false;           // 是否有命令尚未收到终态（当前是否有一条命令已经发出去了，但还没有收到最终结果）
     devicescope::client::ConnectionState m_currentState
         = devicescope::client::ConnectionState::Disconnected;  // 当前连接状态
+
+    // ---------- 报警控件 ----------
+    QTableWidget *m_activeAlarmTable = nullptr;   // 活动报警表
+    QTableWidget *m_alarmHistoryTable = nullptr;  // 报警历史表
+    QHash<quint32, int> m_activeAlarmRows;        // alarmId -> 活动报警行号(用于删除任意警告行)
+    QHash<quint32, devicescope::protocol::AlarmState> m_lastAlarmStates; // 去重：alarmId -> 最近状态
 
     // ---------- 刷新节流 ----------
     QTimer *m_refreshTimer = nullptr;   // 周期性刷新 UI（避免每条数据都更新界面）
