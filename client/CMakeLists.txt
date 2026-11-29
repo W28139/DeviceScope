@@ -25,6 +25,8 @@ devicescope_set_warnings(devicescope_client_core)
 
 # 存储库：SQLite 持久化，与网络层解耦，便于独立测试
 add_library(devicescope_storage STATIC
+    src/storage/HistoryRepository.cpp
+    src/storage/HistoryRepository.h
     src/storage/StorageClient.cpp
     src/storage/StorageClient.h
     src/storage/StorageWorker.cpp

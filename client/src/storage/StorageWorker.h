@@ -37,6 +37,7 @@ private:
     bool openDatabase(const QString &dbPath); // 创建连接并设置 PRAGMA
     bool migrate();                           // 按版本号执行迁移
     bool migrateToVersion1();                 // 建表、建索引、写入版本号
+    bool applyRetention();                    // 启动时删除 7 天前的遥测
     int schemaVersion() const;                // 读取当前版本；表不存在时返回 0
     void closeDatabase();                     // 关闭并移除连接
 

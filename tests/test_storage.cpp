@@ -6,6 +6,7 @@
 #include "devicescope/protocol/Message.h"
 
 #include <QtCore/QAtomicInt>
+#include <QtCore/QDateTime>
 #include <QtCore/QFileInfo>
 #include <QtCore/QTemporaryDir>
 #include <QtSql/QSqlDatabase>
@@ -216,6 +217,7 @@ private slots:
     void shutdownFlushesPendingTelemetry();
     void storesAlarms();
     void storesCommands();
+    void deletesExpiredTelemetryOnStart();
 };
 
 void StorageTest::createsSchema()
@@ -451,6 +453,47 @@ void StorageTest::storesCommands()
     QVERIFY(rows.at(2).commandType.isNull()); // 未发出的命令没有类型
     QCOMPARE(rows.at(2).result, static_cast<int>(CommandResultCode::NotSent));
     QCOMPARE(rows.at(2).message, QStringLiteral("未连接"));
+}
+
+void StorageTest::deletesExpiredTelemetryOnStart()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dbPath = dir.filePath(QStringLiteral("devicescope.db"));
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 expiredTs = now - 8LL * 24 * 60 * 60 * 1000;
+    const qint64 freshTs = now - 24LL * 60 * 60 * 1000;
+
+    {
+        TelemetryQueue queue(16);
+        StorageClient client(dbPath, &queue);
+        QSignalSpy ready(&client, &StorageClient::storageReady);
+        QSignalSpy errors(&client, &StorageClient::storageError);
+        QSignalSpy stats(&client, &StorageClient::statsChanged);
+        QTRY_VERIFY_WITH_TIMEOUT(ready.count() + errors.count() > 0, 5000);
+        QCOMPARE(errors.count(), 0);
+
+        queue.push(makeSample(static_cast<quint64>(expiredTs)));
+        queue.push(makeSample(static_cast<quint64>(freshTs)));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !stats.isEmpty() && stats.last().at(0).toULongLong() >= 2, 5000);
+    }
+
+    // 第二个实例启动时执行保留清理，过期行应被删除。
+    {
+        StorageClient client(dbPath);
+        QSignalSpy ready(&client, &StorageClient::storageReady);
+        QSignalSpy errors(&client, &StorageClient::storageError);
+        QTRY_VERIFY_WITH_TIMEOUT(ready.count() + errors.count() > 0, 5000);
+        QCOMPARE(errors.count(), 0);
+        QCOMPARE(ready.count(), 1);
+    }
+
+    const TelemetryStats stats = readTelemetry(dbPath);
+    QCOMPARE(stats.rows, 1);
+    QCOMPARE(stats.minTs, freshTs);
+    QCOMPARE(stats.maxTs, freshTs);
 }
 
 QTEST_GUILESS_MAIN(StorageTest)

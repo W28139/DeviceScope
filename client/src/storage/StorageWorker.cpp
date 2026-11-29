@@ -20,6 +20,7 @@ constexpr int kDrainIntervalMs = 100;  // 从队列取数据的频率
 constexpr int kMaxDrainPerTick = 2000; // 单次最多取出的样本数
 constexpr int kBatchRows = 500;        // 达到该行数立即提交
 constexpr qint64 kBatchIntervalMs = 1000; // 或最多积压 1 秒
+constexpr qint64 kRetentionMs = 7LL * 24 * 60 * 60 * 1000; // 历史数据保留 7 天
 
 // 每个 StorageWorker 使用唯一连接名，避免测试中多个实例互相干扰。
 QAtomicInt connectionCounter{0};
@@ -77,6 +78,9 @@ void StorageWorker::start(const QString &dbPath, TelemetryQueue *telemetryQueue)
         closeDatabase();           // 迁移失败就不要留半开的连接
         return;
     }
+
+    // 清理失败不阻塞启动：只是旧数据多留一会儿，不应影响写入和查询。
+    applyRetention();
 
     // 定时器必须在存储线程中创建，回调和 QSqlDatabase 操作都留在本线程。
     m_flushTimer = new QTimer(this);
@@ -342,6 +346,22 @@ bool StorageWorker::migrateToVersion1()
     if (!query.exec(QStringLiteral("DELETE FROM schema_version"))
         || !query.exec(QStringLiteral("INSERT INTO schema_version(version) VALUES(1)"))) {
         emit storageError(tr("写入数据库版本失败: %1").arg(query.lastError().text()));
+        return false;
+    }
+    return true;
+}
+
+// 启动时删除超过保留期的遥测；报警和命令记录量小，不在这里清理。
+bool StorageWorker::applyRetention()
+{
+    QSqlQuery query(m_db);
+    if (!query.prepare(QStringLiteral("DELETE FROM telemetry WHERE ts < ?"))) {
+        emit storageError(tr("清理过期遥测失败: %1").arg(query.lastError().text()));
+        return false;
+    }
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch() - kRetentionMs);
+    if (!query.exec()) {
+        emit storageError(tr("清理过期遥测失败: %1").arg(query.lastError().text()));
         return false;
     }
     return true;

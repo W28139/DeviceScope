@@ -2,16 +2,21 @@
 
 #include "core/TelemetryQueue.h"
 #include "network/NetworkClient.h"
+#include "storage/HistoryRepository.h"
 #include "storage/StorageClient.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDebug>
+#include <QtCore/QFile>
 #include <QtCore/QTimer>
 #include <QtCore/QVariant>
 #include <QtGui/QCloseEvent>
 #include <QtGui/QColor>
 #include <QtWidgets/QAbstractItemView>
+#include <QtWidgets/QComboBox>
+#include <QtWidgets/QDateTimeEdit>
+#include <QtWidgets/QFileDialog>
 #include <QtWidgets/QFormLayout>
 #include <QtWidgets/QGroupBox>
 #include <QtWidgets/QHBoxLayout>
@@ -30,6 +35,9 @@
 
 using devicescope::client::CommandResultCode;
 using devicescope::client::ConnectionState;
+using devicescope::client::HistoryPage;
+using devicescope::client::HistoryQuery;
+using devicescope::client::HistoryRepository;
 using devicescope::client::NetworkClient;
 using devicescope::client::StorageClient;
 using devicescope::protocol::AckResult;
@@ -65,6 +73,13 @@ QString formatTimestamp(quint64 timestampMs)
 {
     return QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(timestampMs))
         .toString(QStringLiteral("HH:mm:ss.zzz"));
+}
+
+// 历史查询需要完整日期，避免跨天数据无法区分
+QString formatHistoryTimestamp(quint64 timestampMs)
+{
+    return QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(timestampMs))
+        .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
 }
 
 // 命令名称
@@ -197,8 +212,23 @@ MainWindow::MainWindow(const QString &dbPath, QWidget *parent)
     connect(m_refreshTimer, &QTimer::timeout, this, &MainWindow::onTelemetryTick);
     m_refreshTimer->start();
 
+    // 存储线程报告“数据库已就绪”后，在 UI 线程为历史查询单独开一个只读连接
     connect(m_storage, &StorageClient::storageReady, this,
-            [](const QString &path) { qInfo() << "storage ready:" << path; });
+            [this](const QString &path) {
+                qInfo() << "storage ready:" << path;
+
+                // 历史查询使用 UI 线程的独立只读连接；失败只禁用历史页。
+                auto *history = new HistoryRepository(path);
+                QString error;
+                if (!history->open(&error)) {
+                    qWarning() << "history open failed:" << error;
+                    statusBar()->showMessage(tr("历史查询不可用: %1").arg(error), 5000);
+                    delete history;
+                    return; // 不设置 m_history，历史按钮保持禁用
+                }
+                m_history = history;
+                updateHistoryButtons();
+            });
     connect(m_storage, &StorageClient::storageError, this,
             [this](const QString &message) {
                 qWarning() << "storage error:" << message;
@@ -214,11 +244,19 @@ MainWindow::MainWindow(const QString &dbPath, QWidget *parent)
     updateForState(ConnectionState::Disconnected);
 }
 
+MainWindow::~MainWindow()
+{
+    delete m_history;
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (m_refreshTimer != nullptr) {
         m_refreshTimer->stop();
     }
+    // 先释放读连接，再让存储线程关闭写连接。
+    delete m_history;
+    m_history = nullptr;
     m_network->disconnectFromHost();
     if (m_storage != nullptr) {
         m_storage->shutdown();
@@ -258,17 +296,17 @@ void MainWindow::setupUi()
     barLayout->addWidget(m_stateLabel);
     layout->addWidget(connectionBar);
 
-    // 中部标签页：实时监控、报警已实现，其余步骤 10–12 填充
+    // 中部标签页：实时监控、报警、历史已实现，日志在步骤 12 填充
     auto *tabs = new QTabWidget(central);
     tabs->addTab(createRealtimeTab(), tr("实时监控"));
     tabs->addTab(createAlarmTab(), tr("报警"));
+    tabs->addTab(createHistoryTab(), tr("历史"));
 
     const auto addPlaceholder = [tabs](const QString &title, const QString &text) {
         auto *label = new QLabel(text, tabs);
         label->setAlignment(Qt::AlignCenter);
         tabs->addTab(label, title);
     };
-    addPlaceholder(tr("历史"), tr("步骤 11 实现"));
     addPlaceholder(tr("日志"), tr("步骤 12 实现"));
     layout->addWidget(tabs, 1);
 
@@ -422,6 +460,235 @@ QWidget *MainWindow::createAlarmTab()
     layout->addWidget(historyLabel);
     layout->addWidget(m_alarmHistoryTable, 2);
     return tab;
+}
+
+// =====================================================================
+// 创建"历史数据"标签页：查询条件区 + 结果表格 + 分页/导出
+// =====================================================================
+QWidget *MainWindow::createHistoryTab()
+{
+    auto *tab = new QWidget;
+
+    // ---------- 查询条件区 ----------
+    // 起始时间：默认 7 天前，精确到秒，带日历弹窗
+    m_historyFromEdit = new QDateTimeEdit(tab);
+    m_historyFromEdit->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    m_historyFromEdit->setCalendarPopup(true);
+    m_historyFromEdit->setDateTime(QDateTime::currentDateTime().addDays(-7));
+
+    // 结束时间：默认当前时间
+    m_historyToEdit = new QDateTimeEdit(tab);
+    m_historyToEdit->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    m_historyToEdit->setCalendarPopup(true);
+    m_historyToEdit->setDateTime(QDateTime::currentDateTime());
+
+    // 每页条数选择（100 / 1000，data 里存实际值）
+    m_historyPageSizeCombo = new QComboBox(tab);
+    m_historyPageSizeCombo->addItem(tr("每页 100"), 100);
+    m_historyPageSizeCombo->addItem(tr("每页 1000"), 1000);
+
+    // 操作按钮与状态标签
+    m_historyQueryButton = new QPushButton(tr("查询"), tab);
+    m_historyPrevButton = new QPushButton(tr("上一页"), tab);
+    m_historyNextButton = new QPushButton(tr("下一页"), tab);
+    m_historyExportButton = new QPushButton(tr("导出当前页 CSV"), tab);
+    m_historyCountLabel = new QLabel(tr("本页 0 行"), tab);
+
+    // 数据库就绪前禁用所有操作（由 updateHistoryButtons() 后续接管）
+    m_historyQueryButton->setEnabled(false);
+    m_historyPrevButton->setEnabled(false);
+    m_historyNextButton->setEnabled(false);
+    m_historyExportButton->setEnabled(false);
+
+    // 查询条件一行水平布局
+    auto *controls = new QHBoxLayout;
+    controls->addWidget(new QLabel(tr("起始"), tab));
+    controls->addWidget(m_historyFromEdit);
+    controls->addWidget(new QLabel(tr("结束"), tab));
+    controls->addWidget(m_historyToEdit);
+    controls->addWidget(m_historyPageSizeCombo);
+    controls->addWidget(m_historyQueryButton);
+    controls->addWidget(m_historyPrevButton);
+    controls->addWidget(m_historyNextButton);
+    controls->addWidget(m_historyExportButton);
+    controls->addStretch(1);              // 弹簧把计数标签推到最右
+    controls->addWidget(m_historyCountLabel);
+
+    // ---------- 查询结果表格 ----------
+    m_historyTable = new QTableWidget(0, 5, tab);
+    m_historyTable->setHorizontalHeaderLabels(
+        {tr("时间"), tr("温度 (°C)"), tr("压力 (kPa)"), tr("转速 (rpm)"), tr("状态")});
+    m_historyTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_historyTable->horizontalHeader()->setHighlightSections(false);
+    // 时间列按内容宽度，其余列均分
+    m_historyTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_historyTable->verticalHeader()->setVisible(false);
+    m_historyTable->setEditTriggers(QAbstractItemView::NoEditTriggers);      // 只读
+    m_historyTable->setSelectionBehavior(QAbstractItemView::SelectRows);     // 整行选中
+    m_historyTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_historyTable->setAlternatingRowColors(true);                           // 斑马纹
+    m_historyTable->setShowGrid(false);                                      // 隐藏网格线
+
+    auto *layout = new QVBoxLayout(tab);
+    layout->addLayout(controls);
+    layout->addWidget(m_historyTable, 1);   // 表格占据剩余空间
+
+    // ---------- 信号连接 ----------
+    connect(m_historyQueryButton, &QPushButton::clicked, this,
+            &MainWindow::onHistoryQueryClicked);
+    connect(m_historyPrevButton, &QPushButton::clicked, this,
+            &MainWindow::onHistoryPrevClicked);
+    connect(m_historyNextButton, &QPushButton::clicked, this,
+            &MainWindow::onHistoryNextClicked);
+    connect(m_historyExportButton, &QPushButton::clicked, this,
+            &MainWindow::onHistoryExportClicked);
+    // 换页大小：仅在已有查询结果时，从第 1 页重新查询
+    connect(m_historyPageSizeCombo, &QComboBox::currentIndexChanged, this, [this] {
+        if (!m_historyQueried) {
+            return;
+        }
+        m_historyPageSize = m_historyPageSizeCombo->currentData().toInt();
+        m_historyOffset = 0;
+        refreshHistoryPage();
+    });
+
+    return tab;
+}
+
+// 点击"查询"：取时间区间快照 → 重置分页 → 刷新第一页
+void MainWindow::onHistoryQueryClicked()
+{
+    if (m_history == nullptr) {
+        return;
+    }
+
+    const qint64 fromMs = m_historyFromEdit->dateTime().toMSecsSinceEpoch();
+    // 结束时间精确到秒，+999ms 以包含选中那一整秒
+    const qint64 toMs = m_historyToEdit->dateTime().toMSecsSinceEpoch() + 999;
+    if (fromMs > toMs) {
+        statusBar()->showMessage(tr("起始时间不能晚于结束时间"), 3000);
+        return;
+    }
+
+    // 保存查询条件快照：后续翻页/导出都基于此，
+    // 避免查询期间新写入的数据导致分页漂移
+    m_historyFromMs = fromMs;
+    m_historyToMs = toMs;
+    m_historyPageSize = m_historyPageSizeCombo->currentData().toInt();
+    m_historyOffset = 0;
+    m_historyQueried = true;
+    refreshHistoryPage();
+}
+
+// 上一页：偏移量回退一页，不小于 0
+void MainWindow::onHistoryPrevClicked()
+{
+    m_historyOffset = qMax(0, m_historyOffset - m_historyPageSize);
+    refreshHistoryPage();
+}
+
+// 下一页：偏移量前进一页（是否越界由 hasMore 控制按钮）
+void MainWindow::onHistoryNextClicked()
+{
+    m_historyOffset += m_historyPageSize;
+    refreshHistoryPage();
+}
+
+// 按当前快照（时间区间/页大小/偏移）查询并刷新表格
+void MainWindow::refreshHistoryPage()
+{
+    if (m_history == nullptr || m_historyTable == nullptr) {
+        return;
+    }
+
+    HistoryQuery request;
+    request.fromMs = m_historyFromMs;
+    request.toMs = m_historyToMs;
+    request.limit = m_historyPageSize;
+    request.offset = m_historyOffset;
+
+    const HistoryPage page = m_history->query(request);
+    m_historyRows = page.rows;          // 缓存当前页，供导出使用
+    m_historyHasMore = page.hasMore;    // 是否还有下一页
+
+    // 批量填充表格时先关闭刷新，减少重绘抖动
+    m_historyTable->setUpdatesEnabled(false);
+    m_historyTable->setRowCount(0);
+    for (const Telemetry &sample : page.rows) {
+        const int row = m_historyTable->rowCount();
+        m_historyTable->insertRow(row);
+        const auto setItem = [this, row](int column, const QString &text) {
+            m_historyTable->setItem(row, column, new QTableWidgetItem(text));
+        };
+        setItem(0, formatHistoryTimestamp(sample.timestampMs));
+        setItem(1, QString::number(sample.temperatureC, 'f', 1));
+        setItem(2, QString::number(sample.pressureKPa, 'f', 1));
+        setItem(3, QString::number(sample.rpm, 'f', 0));
+        setItem(4, deviceStateText(sample.deviceState));
+    }
+    m_historyTable->setUpdatesEnabled(true);
+    m_historyTable->scrollToTop();
+
+    // 更新状态栏与计数标签
+    if (!page.ok()) {
+        m_historyCountLabel->setText(tr("查询失败"));
+        statusBar()->showMessage(page.error, 5000);
+    } 
+    else {
+        const int pageNumber = m_historyOffset / m_historyPageSize + 1;
+        m_historyCountLabel->setText(tr("第 %1 页 · 本页 %2 行%3")
+                                         .arg(pageNumber)
+                                         .arg(page.rows.size())
+                                         .arg(page.hasMore ? tr("（还有更多）") : QString()));
+    }
+    updateHistoryButtons();
+}
+
+// 根据当前状态刷新按钮可用性（数据库是否就绪、是否有上/下页、是否有数据可导出）
+void MainWindow::updateHistoryButtons()
+{
+    const bool ready = (m_history != nullptr);
+    m_historyQueryButton->setEnabled(ready);
+    m_historyPrevButton->setEnabled(ready && m_historyOffset > 0);
+    m_historyNextButton->setEnabled(ready && m_historyHasMore);
+    m_historyExportButton->setEnabled(ready && !m_historyRows.isEmpty());
+}
+
+// 导出当前页为 CSV 文件
+void MainWindow::onHistoryExportClicked()
+{
+    if (m_historyRows.isEmpty()) {
+        return;
+    }
+
+    // 默认文件名：telemetry-<时间戳>.csv
+    const QString suggested = QStringLiteral("telemetry-%1.csv")
+                                  .arg(QDateTime::currentDateTime().toString(
+                                      QStringLiteral("yyyyMMdd-HHmmss")));
+    QString path = QFileDialog::getSaveFileName(this, tr("导出当前页 CSV"), suggested,
+                                                tr("CSV 文件 (*.csv)"));
+    if (path.isEmpty()) {
+        return;   // 用户取消
+    }
+    // 补全 .csv 后缀
+    if (!path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive)) {
+        path += QStringLiteral(".csv");
+    }
+
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        statusBar()->showMessage(tr("导出失败: %1").arg(file.errorString()), 5000);
+        return;
+    }
+    // 复用 HistoryRepository::toCsv 完成转义与拼接
+    const QByteArray csv = HistoryRepository::toCsv(m_historyRows);
+    if (file.write(csv) != csv.size()) {           // 校验写入完整性
+        statusBar()->showMessage(tr("导出失败: %1").arg(file.errorString()), 5000);
+        return;
+    }
+    file.close();
+    statusBar()->showMessage(tr("已导出 %1 行到 %2").arg(m_historyRows.size()).arg(path),
+                             5000);
 }
 
 void MainWindow::onConnectClicked()
