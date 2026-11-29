@@ -4,6 +4,7 @@
 
 #include "devicescope/protocol/Message.h"
 
+#include <QtCore/QHash>
 #include <QtCore/QVector>
 #include <QtWidgets/QMainWindow>
 
@@ -44,6 +45,19 @@ private:
     void updateSnapshot(const devicescope::protocol::Telemetry &sample);          // 更新“最新值”面板（温度/压力/RPM 等）
     void clearRealtimeView();           // 清空实时视图（断开或重连时调用）
 
+    // ---------- 控制命令 ----------
+    void onCommandClicked(devicescope::protocol::CommandId commandId); // 用户点击控制按钮
+    void updateCommandButtons();                                       // 根据连接状态与在途命令刷新按钮
+    void onCommandSent(quint32 requestId, devicescope::protocol::CommandId commandId); // 命令已发出
+    void onCommandAcknowledged(quint32 requestId, devicescope::protocol::CommandId commandId,
+                               devicescope::protocol::AckResult result, const QString &message,
+                               qint64 latencyMs);                      // 收到 ACK
+    void onCommandTimedOut(quint32 requestId);                         // 命令超时
+    void onCommandFailed(quint32 requestId, const QString &reason);    // 命令失败/未发出
+    void updateCommandRow(quint32 requestId, const QString &status, const QString &latency,
+                          const QString &message);                     // 按 requestId 更新历史行
+    void trimCommandRows();                                            // 限制命令历史行数
+
     // ---------- 业务对象（非拥有/外部注入） ----------
     devicescope::client::NetworkClient *m_network = nullptr;   // 网络客户端：连接/断开入口
     devicescope::client::TelemetryQueue *m_telemetry = nullptr; // 遥测队列：工作线程写入、UI 线程消费
@@ -69,6 +83,16 @@ private:
     QLabel *m_rpmLabel = nullptr;             // 最新转速值
     QLabel *m_stateValueLabel = nullptr;      // 最新设备状态值
     QLabel *m_lastUpdateLabel = nullptr;      // 最近一次更新时间戳
+
+    // ---------- 控制命令控件 ----------
+    QPushButton *m_startButton = nullptr;     // 启动按钮
+    QPushButton *m_stopButton = nullptr;      // 停止按钮
+    QPushButton *m_resetButton = nullptr;     // 复位按钮
+    QTableWidget *m_commandTable = nullptr;   // 命令历史表格
+    QHash<quint32, int> m_commandRows;        // requestId -> 命令历史行号
+    bool m_commandInFlight = false;           // 是否有命令尚未收到终态（当前是否有一条命令已经发出去了，但还没有收到最终结果）
+    devicescope::client::ConnectionState m_currentState
+        = devicescope::client::ConnectionState::Disconnected;  // 当前连接状态
 
     // ---------- 刷新节流 ----------
     QTimer *m_refreshTimer = nullptr;   // 周期性刷新 UI（避免每条数据都更新界面）

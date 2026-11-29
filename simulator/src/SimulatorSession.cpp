@@ -133,22 +133,34 @@ void SimulatorSession::handleMessage(const DecodedMessage &message)
         }
 
         QString text;
+        AckResult result = AckResult::Ok;
+        const DeviceState current = m_device.state();  // 命令执行前的设备状态
         switch (command.value().commandId) {  // 根据命令 ID 操作设备模型
         case CommandId::Start:
-            m_device.start();
-            text = QStringLiteral("已启动");
+            if (current == DeviceState::Running) {  // 已在运行，拒绝重复启动
+                result = AckResult::Rejected;
+                text = QStringLiteral("设备已在运行");
+            } else {
+                m_device.start();
+                text = QStringLiteral("已启动");
+            }
             break;
         case CommandId::Stop:
-            m_device.stop();
-            text = QStringLiteral("已停止");
+            if (current != DeviceState::Running) {  // 未运行，停止无意义
+                result = AckResult::Rejected;
+                text = QStringLiteral("设备未运行");
+            } else {
+                m_device.stop();
+                text = QStringLiteral("已停止");
+            }
             break;
         case CommandId::Reset:
-            m_device.reset();
+            m_device.reset();  // 复位幂等，任意状态都允许
             text = QStringLiteral("已复位");
             break;
         }
 
-        const CommandAck ack{command.value().commandId, AckResult::Ok, text};  // 构造 ACK
+        const CommandAck ack{command.value().commandId, result, text};  // 构造 ACK
         const auto payload = encodeCommandAck(ack);  // 编码 ACK
         if (payload.hasValue()) {
             sendFrame(MessageType::CommandAck, kFlagResponse, message.header.requestId,

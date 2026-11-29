@@ -6,6 +6,7 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QTimer>
+#include <QtCore/QVariant>
 #include <QtWidgets/QAbstractItemView>
 #include <QtWidgets/QFormLayout>
 #include <QtWidgets/QGroupBox>
@@ -13,6 +14,7 @@
 #include <QtWidgets/QHeaderView>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QLineEdit>
+#include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSpinBox>
 #include <QtWidgets/QStatusBar>
@@ -31,6 +33,8 @@ namespace {
 constexpr int kRefreshIntervalMs = 50;   // UI 刷新上限约 20 FPS
 constexpr int kMaxDrainPerTick = 200;    // 单次最多取出的样本数，避免卡顿恢复时爆发
 constexpr int kMaxRows = 200;            // 表格保留的最近遥测条数
+constexpr int kMaxCommandRows = 200;     // 命令历史最多保留的条数
+constexpr qint64 kCommandTimeoutMs = 3000; // 与网络层默认命令超时保持一致，仅用于文案
 
 // 把状态字段转为文字，方便显示
 QString deviceStateText(devicescope::protocol::DeviceState state)
@@ -53,6 +57,34 @@ QString formatTimestamp(quint64 timestampMs)
 {
     return QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(timestampMs))
         .toString(QStringLiteral("HH:mm:ss.zzz"));
+}
+
+// 命令名称
+QString commandText(devicescope::protocol::CommandId commandId)
+{
+    switch (commandId) {
+    case devicescope::protocol::CommandId::Start:
+        return QObject::tr("启动");
+    case devicescope::protocol::CommandId::Stop:
+        return QObject::tr("停止");
+    case devicescope::protocol::CommandId::Reset:
+        return QObject::tr("复位");
+    }
+    return QObject::tr("未知");
+}
+
+// ACK 结果名称
+QString ackResultText(devicescope::protocol::AckResult result)
+{
+    switch (result) {
+    case devicescope::protocol::AckResult::Ok:
+        return QObject::tr("成功");
+    case devicescope::protocol::AckResult::Rejected:
+        return QObject::tr("被拒绝");
+    case devicescope::protocol::AckResult::Failed:
+        return QObject::tr("失败");
+    }
+    return QObject::tr("未知");
 }
 
 } // namespace
@@ -87,19 +119,12 @@ MainWindow::MainWindow(QWidget *parent)
                         .arg(attempt)
                         .arg(delayMs / 1000.0, 0, 'f', 1));
             });
-    connect(m_network, &NetworkClient::commandFailed, this,
-            [this](quint32 requestId, const QString &reason) {
-                // 断线批量失败由重连提示统一展示，避免覆盖倒计时
-                if (reason == QStringLiteral("连接断开")) {
-                    return;
-                }
-                statusBar()->showMessage(
-                    tr("命令失败（#%1）：%2").arg(requestId).arg(reason), 5000);
-            });
+    connect(m_network, &NetworkClient::commandSent, this, &MainWindow::onCommandSent);
+    connect(m_network, &NetworkClient::commandAcknowledged, this,
+            &MainWindow::onCommandAcknowledged);
     connect(m_network, &NetworkClient::commandTimedOut, this,
-            [this](quint32 requestId) {
-                statusBar()->showMessage(tr("命令超时（#%1）").arg(requestId), 5000);
-            });
+            &MainWindow::onCommandTimedOut);
+    connect(m_network, &NetworkClient::commandFailed, this, &MainWindow::onCommandFailed);
     connect(m_network, &NetworkClient::statsChanged, this,
             [this](quint64 receivedFrames) {
                 m_statsLabel->setText(tr("收包: %1").arg(receivedFrames));
@@ -194,6 +219,28 @@ QWidget *MainWindow::createRealtimeTab()
     form->addRow(tr("设备状态"), m_stateValueLabel);
     form->addRow(tr("最后更新"), m_lastUpdateLabel);
 
+    // ---------- 设备控制 ----------
+    // 三个按钮与当前值面板并排，未连接或有命令在途时禁用
+    auto *controlBox = new QGroupBox(tr("设备控制"), tab);
+    auto *controlLayout = new QHBoxLayout(controlBox);
+    m_startButton = new QPushButton(tr("启动"), controlBox);
+    m_stopButton = new QPushButton(tr("停止"), controlBox);
+    m_resetButton = new QPushButton(tr("复位"), controlBox);
+    controlLayout->addWidget(m_startButton);
+    controlLayout->addWidget(m_stopButton);
+    controlLayout->addWidget(m_resetButton);
+    controlLayout->addStretch(1);
+
+    connect(m_startButton, &QPushButton::clicked, this,
+            [this] { onCommandClicked(devicescope::protocol::CommandId::Start); });
+    connect(m_stopButton, &QPushButton::clicked, this,
+            [this] { onCommandClicked(devicescope::protocol::CommandId::Stop); });
+    connect(m_resetButton, &QPushButton::clicked, this,
+            [this] { onCommandClicked(devicescope::protocol::CommandId::Reset); });
+    m_startButton->setEnabled(false);
+    m_stopButton->setEnabled(false);
+    m_resetButton->setEnabled(false);
+
     // ---------- 最近遥测表格 ----------
     // 0 行 5 列；行数由 kMaxRows 在 appendSamples 中限制（滚动窗口）
     m_telemetryTable = new QTableWidget(0, 5, tab);
@@ -208,10 +255,36 @@ QWidget *MainWindow::createRealtimeTab()
     m_telemetryTable->setAlternatingRowColors(true);   // 隔行变色，易读
     m_telemetryTable->setShowGrid(false);              // 隐藏网格线，观感更干净
 
-    // ---------- 页面整体布局：快照在上，表格占据剩余空间 ----------
+    // ---------- 命令历史 ----------
+    // 时间为发送时刻，状态/延迟/信息由 requestId 对应的信号回填
+    auto *historyLabel = new QLabel(tr("命令历史"), tab);
+    m_commandTable = new QTableWidget(0, 6, tab);
+    m_commandTable->setHorizontalHeaderLabels(
+        {tr("时间"), tr("命令"), tr("ID"), tr("状态"), tr("延迟"), tr("信息")});
+    auto *commandHeader = m_commandTable->horizontalHeader();
+    for (int column = 0; column < 5; ++column) {
+        commandHeader->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+    }
+    commandHeader->setSectionResizeMode(5, QHeaderView::Stretch);  // 信息列占满剩余宽度
+    commandHeader->setHighlightSections(false);
+    m_commandTable->verticalHeader()->setVisible(false);
+    m_commandTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_commandTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_commandTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_commandTable->setAlternatingRowColors(true);
+    m_commandTable->setShowGrid(false);
+
+    // ---------- 页面整体布局 ----------
+    // 顶部：当前值 + 设备控制并排；中部遥测表格；底部命令历史
+    auto *topRow = new QHBoxLayout;
+    topRow->addWidget(snapshotBox, 1);
+    topRow->addWidget(controlBox);
+
     auto *layout = new QVBoxLayout(tab);
-    layout->addWidget(snapshotBox);
-    layout->addWidget(m_telemetryTable, 1);   // 拉伸因子 1，让表格填满剩余高度
+    layout->addLayout(topRow);
+    layout->addWidget(m_telemetryTable, 3);
+    layout->addWidget(historyLabel);
+    layout->addWidget(m_commandTable, 2);
     return tab;
 }
 
@@ -315,6 +388,11 @@ void MainWindow::clearRealtimeView()
 
 void MainWindow::updateForState(devicescope::client::ConnectionState state)
 {
+    m_currentState = state;
+    if (state != ConnectionState::Connected) {
+        m_commandInFlight = false;  // 非连接态不可能再有命令在途
+    }
+
     switch (state) {
     case ConnectionState::Disconnected:
         statusBar()->clearMessage();
@@ -366,5 +444,163 @@ void MainWindow::updateForState(devicescope::client::ConnectionState state)
         m_deviceLabel->setText(tr("设备: -"));
         clearRealtimeView();
         break;
+    }
+
+    updateCommandButtons();
+}
+
+// 命令按钮点击处理：检查状态 -> 必要时确认 -> 置在途 -> 发送
+void MainWindow::onCommandClicked(devicescope::protocol::CommandId commandId)
+{
+    // 已有命令在途，或未连接，直接忽略(避免重复向终端发送命令)
+    if (m_commandInFlight || m_currentState != ConnectionState::Connected) {
+        return;
+    }
+
+    // 停止/复位属于破坏性操作，需要用户确认；启动不确认。
+    if (commandId != devicescope::protocol::CommandId::Start) {
+        const auto answer = QMessageBox::question(
+            this, tr("确认命令"),
+            tr("确定要%1设备吗？").arg(commandText(commandId)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            return;
+        }
+    }
+
+    // 点击即置在途，堵住 commandSent 返回前的双击窗口。
+    m_commandInFlight = true;
+    updateCommandButtons();
+    // 发送命令
+    m_network->sendCommand(commandId);
+}
+
+// 根据“已连接 + 无在途命令”统一刷新三个命令按钮的可用状态
+void MainWindow::updateCommandButtons()
+{
+    // 如果是已连接且无命令在途中，那三个按钮就可以正常点击
+    const bool enabled =
+        m_currentState == ConnectionState::Connected && !m_commandInFlight;
+    m_startButton->setEnabled(enabled);
+    m_stopButton->setEnabled(enabled);
+    m_resetButton->setEnabled(enabled);
+}
+
+// 命令已发出：在表格追加一行“发送中”，记录 requestId -> 行号映射
+void MainWindow::onCommandSent(quint32 requestId,
+                               devicescope::protocol::CommandId commandId)
+{
+    // 追加一行“发送中”，requestId 同时写进 UserRole，行被淘汰时可反查。
+    const int row = m_commandTable->rowCount();
+    m_commandTable->insertRow(row);
+    m_commandTable->setItem(
+        row, 0,
+        new QTableWidgetItem(QDateTime::currentDateTime().toString(
+            QStringLiteral("HH:mm:ss.zzz"))));
+    m_commandTable->setItem(row, 1, new QTableWidgetItem(commandText(commandId)));
+    auto *idItem = new QTableWidgetItem(QStringLiteral("#%1").arg(requestId));
+    idItem->setData(Qt::UserRole, requestId);
+    m_commandTable->setItem(row, 2, idItem);
+    m_commandTable->setItem(row, 3, new QTableWidgetItem(tr("发送中")));
+    m_commandTable->setItem(row, 4, new QTableWidgetItem(QStringLiteral("-")));
+    m_commandTable->setItem(row, 5, new QTableWidgetItem(QStringLiteral("-")));
+
+    m_commandRows.insert(requestId, row);   // 记住 requestId 对应的行号
+    trimCommandRows();                      // 超限则淘汰最旧行
+    m_commandTable->scrollToBottom();       // 滚动到最新行
+}
+
+// 收到 ACK（终态之一）：更新表格行、清在途标志、状态栏提示
+void MainWindow::onCommandAcknowledged(quint32 requestId,
+                                       devicescope::protocol::CommandId commandId,
+                                       devicescope::protocol::AckResult result,
+                                       const QString &message, qint64 latencyMs)
+{
+    const QString status = ackResultText(result);
+    const QString latency =
+        latencyMs >= 0 ? tr("%1 ms").arg(latencyMs) : QStringLiteral("-");
+    updateCommandRow(requestId, status, latency,
+                     message.isEmpty() ? QStringLiteral("-") : message);
+
+    // 收到终态，解除在途，恢复按钮
+    m_commandInFlight = false;
+    updateCommandButtons();
+
+    if (result == devicescope::protocol::AckResult::Ok) {
+        statusBar()->showMessage(
+            tr("命令 %1 成功（#%2，%3 ms）")
+                .arg(commandText(commandId))
+                .arg(requestId)
+                .arg(latencyMs),
+            5000);
+    } else {
+        statusBar()->showMessage(
+            tr("命令 %1 %2（#%3）：%4")
+                .arg(commandText(commandId), status)
+                .arg(requestId)
+                .arg(message),
+            5000);
+    }
+}
+
+// 命令超时（终态之一）：标记超时、清在途、状态栏提示
+void MainWindow::onCommandTimedOut(quint32 requestId)
+{
+    updateCommandRow(requestId, tr("超时"), QStringLiteral("-"),
+                     tr("超过 %1 秒未响应").arg(kCommandTimeoutMs / 1000));
+    m_commandInFlight = false;
+    updateCommandButtons();
+    statusBar()->showMessage(tr("命令超时（#%1）").arg(requestId), 5000);
+}
+
+// 命令失败（终态之一）：可能发生在发出前（无表格行）或发出后
+void MainWindow::onCommandFailed(quint32 requestId, const QString &reason)
+{
+    // 已发出的命令会更新历史行；未发出的命令没有历史行，只走状态栏。
+    updateCommandRow(requestId, tr("失败"), QStringLiteral("-"), reason);
+    m_commandInFlight = false;
+    updateCommandButtons();
+
+    // 连接断开已经由别处提示过，这里不重复弹状态栏
+    if (reason != QStringLiteral("连接断开")) {
+        statusBar()->showMessage(
+            tr("命令失败（#%1）：%2").arg(requestId).arg(reason), 5000);
+    }
+}
+
+// 按 requestId 找到对应表格行，更新状态/延迟/消息三列
+void MainWindow::updateCommandRow(quint32 requestId, const QString &status,
+                                  const QString &latency, const QString &message)
+{
+    const auto it = m_commandRows.constFind(requestId);
+    if (it == m_commandRows.constEnd()) {
+        return;   // 找不到行（例如命令没发出去），直接返回
+    }
+
+    const int row = it.value();
+    if (auto *item = m_commandTable->item(row, 3)) {
+        item->setText(status);
+    }
+    if (auto *item = m_commandTable->item(row, 4)) {
+        item->setText(latency);
+    }
+    if (auto *item = m_commandTable->item(row, 5)) {
+        item->setText(message);
+    }
+}
+
+// 历史行数超限时删最旧行，并同步修正行号映射
+void MainWindow::trimCommandRows()
+{
+    while (m_commandTable->rowCount() > kMaxCommandRows) {
+        // 删除第 0 行前，先从映射里移除它的 requestId
+        if (const auto *item = m_commandTable->item(0, 2)) {
+            m_commandRows.remove(item->data(Qt::UserRole).toUInt());
+        }
+        m_commandTable->removeRow(0);
+        // 删除第 0 行后，其余行的行号全部上移 1
+        for (auto it = m_commandRows.begin(); it != m_commandRows.end(); ++it) {
+            --it.value();
+        }
     }
 }
