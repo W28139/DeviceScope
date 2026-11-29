@@ -91,3 +91,18 @@ target_link_libraries(devicescope_telemetry_tests
 devicescope_set_warnings(devicescope_telemetry_tests)
 
 add_test(NAME telemetry_queue COMMAND devicescope_telemetry_tests)
+
+# 存储测试：建表、索引、schema_version 与重复启动
+add_executable(devicescope_storage_tests
+    test_storage.cpp
+)
+
+target_link_libraries(devicescope_storage_tests
+    PRIVATE
+        Qt6::Test
+        devicescope_storage
+)
+
+devicescope_set_warnings(devicescope_storage_tests)
+
+add_test(NAME storage COMMAND devicescope_storage_tests)

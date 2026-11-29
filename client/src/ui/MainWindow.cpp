@@ -2,12 +2,14 @@
 
 #include "core/TelemetryQueue.h"
 #include "network/NetworkClient.h"
+#include "storage/StorageClient.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDebug>
 #include <QtCore/QTimer>
 #include <QtCore/QVariant>
+#include <QtGui/QCloseEvent>
 #include <QtGui/QColor>
 #include <QtWidgets/QAbstractItemView>
 #include <QtWidgets/QFormLayout>
@@ -26,8 +28,11 @@
 #include <QtWidgets/QVBoxLayout>
 #include <QtWidgets/QWidget>
 
+using devicescope::client::CommandResultCode;
 using devicescope::client::ConnectionState;
 using devicescope::client::NetworkClient;
+using devicescope::client::StorageClient;
+using devicescope::protocol::AckResult;
 using devicescope::protocol::Telemetry;
 
 namespace {
@@ -90,6 +95,20 @@ QString ackResultText(devicescope::protocol::AckResult result)
     return QObject::tr("未知");
 }
 
+// 协议 ACK 结果映射为落盘使用的终态编码。
+CommandResultCode commandResultCode(AckResult result)
+{
+    switch (result) {
+    case AckResult::Ok:
+        return CommandResultCode::Ok;
+    case AckResult::Rejected:
+        return CommandResultCode::Rejected;
+    case AckResult::Failed:
+        return CommandResultCode::Failed;
+    }
+    return CommandResultCode::Failed;
+}
+
 // 报警等级名称
 QString severityText(devicescope::protocol::AlarmSeverity severity)
 {
@@ -127,10 +146,11 @@ QString alarmStateText(devicescope::protocol::AlarmState state)
 
 } // namespace
 
-MainWindow::MainWindow(QWidget *parent)
+MainWindow::MainWindow(const QString &dbPath, QWidget *parent)
     : QMainWindow(parent)
     , m_network(new NetworkClient(this))
     , m_telemetry(m_network->telemetryQueue())
+    , m_storage(new StorageClient(dbPath, m_network->storageTelemetryQueue(), this))
 {
     setWindowTitle(QStringLiteral("DeviceScope %1")
                        .arg(QCoreApplication::applicationVersion()));
@@ -144,6 +164,7 @@ MainWindow::MainWindow(QWidget *parent)
             [this](quint16 deviceId, const QString &deviceName) {
                 m_deviceLabel->setText(
                     tr("设备: %1 (#%2)").arg(deviceName).arg(deviceId));
+                m_storage->setDeviceId(deviceId);
             });
     connect(m_network, &NetworkClient::connectionError, this,
             [this](const QString &message) {
@@ -176,7 +197,33 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_refreshTimer, &QTimer::timeout, this, &MainWindow::onTelemetryTick);
     m_refreshTimer->start();
 
+    connect(m_storage, &StorageClient::storageReady, this,
+            [](const QString &path) { qInfo() << "storage ready:" << path; });
+    connect(m_storage, &StorageClient::storageError, this,
+            [this](const QString &message) {
+                qWarning() << "storage error:" << message;
+                statusBar()->showMessage(message);
+            });
+    connect(m_storage, &StorageClient::statsChanged, this,
+            [this](quint64 writtenRows, quint64 droppedRows) {
+                m_storageLabel->setText(tr("存储: 写入 %1 / 丢弃 %2")
+                                            .arg(writtenRows)
+                                            .arg(droppedRows));
+            });
+
     updateForState(ConnectionState::Disconnected);
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (m_refreshTimer != nullptr) {
+        m_refreshTimer->stop();
+    }
+    m_network->disconnectFromHost();
+    if (m_storage != nullptr) {
+        m_storage->shutdown();
+    }
+    QMainWindow::closeEvent(event);
 }
 
 void MainWindow::setupUi()
@@ -231,9 +278,11 @@ void MainWindow::setupUi()
     m_deviceLabel = new QLabel(tr("设备: -"), this);
     m_statsLabel = new QLabel(tr("收包: 0"), this);
     m_droppedLabel = new QLabel(tr("丢弃样本: 0"), this);
+    m_storageLabel = new QLabel(tr("存储: 写入 0 / 丢弃 0"), this);
     statusBar()->addPermanentWidget(m_deviceLabel);
     statusBar()->addPermanentWidget(m_statsLabel);
     statusBar()->addPermanentWidget(m_droppedLabel);
+    statusBar()->addPermanentWidget(m_storageLabel);
 
     connect(m_connectButton, &QPushButton::clicked, this, &MainWindow::onConnectClicked);
     connect(m_disconnectButton, &QPushButton::clicked, this,
@@ -594,6 +643,7 @@ void MainWindow::onCommandSent(quint32 requestId,
     m_commandTable->setItem(row, 5, new QTableWidgetItem(QStringLiteral("-")));
 
     m_commandRows.insert(requestId, row);   // 记住 requestId 对应的行号
+    m_commandIds.insert(requestId, commandId); // 落盘时需要命令类型
     trimCommandRows();                      // 超限则淘汰最旧行
     m_commandTable->scrollToBottom();       // 滚动到最新行
 }
@@ -607,6 +657,12 @@ void MainWindow::onCommandAcknowledged(quint32 requestId,
     const QString status = ackResultText(result);
     const QString latency =
         latencyMs >= 0 ? tr("%1 ms").arg(latencyMs) : QStringLiteral("-");
+
+    // 终态落盘：ACK 自带命令类型，直接使用；随后移除待落盘的临时映射。
+    m_commandIds.remove(requestId);
+    m_storage->storeCommand(requestId, static_cast<int>(commandId),
+                            commandResultCode(result), latencyMs, message);
+
     updateCommandRow(requestId, status, latency,
                      message.isEmpty() ? QStringLiteral("-") : message);
 
@@ -634,6 +690,14 @@ void MainWindow::onCommandAcknowledged(quint32 requestId,
 // 命令超时（终态之一）：标记超时、清在途、状态栏提示
 void MainWindow::onCommandTimedOut(quint32 requestId)
 {
+    const auto idIt = m_commandIds.constFind(requestId);
+    const int commandType = idIt != m_commandIds.constEnd()
+                                ? static_cast<int>(idIt.value())
+                                : -1;
+    m_commandIds.remove(requestId);
+    m_storage->storeCommand(requestId, commandType, CommandResultCode::Timeout, -1,
+                            QStringLiteral("timeout"));
+
     updateCommandRow(requestId, tr("超时"), QStringLiteral("-"),
                      tr("超过 %1 秒未响应").arg(kCommandTimeoutMs / 1000));
     m_commandInFlight = false;
@@ -644,6 +708,16 @@ void MainWindow::onCommandTimedOut(quint32 requestId)
 // 命令失败（终态之一）：可能发生在发出前（无表格行）或发出后
 void MainWindow::onCommandFailed(quint32 requestId, const QString &reason)
 {
+    // 已记录命令类型说明命令发出过（例如断线失败）；否则属于根本没发出去。
+    const auto idIt = m_commandIds.constFind(requestId);
+    const bool wasSent = idIt != m_commandIds.constEnd();
+    const int commandType = wasSent ? static_cast<int>(idIt.value()) : -1;
+    m_commandIds.remove(requestId);
+    m_storage->storeCommand(requestId, commandType,
+                            wasSent ? CommandResultCode::Failed
+                                    : CommandResultCode::NotSent,
+                            -1, reason);
+
     // 已发出的命令会更新历史行；未发出的命令没有历史行，只走状态栏。
     updateCommandRow(requestId, tr("失败"), QStringLiteral("-"), reason);
     m_commandInFlight = false;
@@ -683,7 +757,9 @@ void MainWindow::trimCommandRows()
     while (m_commandTable->rowCount() > kMaxCommandRows) {
         // 删除第 0 行前，先从映射里移除它的 requestId
         if (const auto *item = m_commandTable->item(0, 2)) {
-            m_commandRows.remove(item->data(Qt::UserRole).toUInt());
+            const quint32 requestId = item->data(Qt::UserRole).toUInt();
+            m_commandRows.remove(requestId);
+            m_commandIds.remove(requestId);
         }
         m_commandTable->removeRow(0);
         // 删除第 0 行后，其余行的行号全部上移 1
@@ -704,6 +780,9 @@ void MainWindow::onAlarmReceived(const devicescope::protocol::Alarm &alarm)
         return;
     }
     m_lastAlarmStates.insert(alarm.alarmId, alarm.state);  // 记住该 alarmId 的最新状态
+
+    // 去重通过后落盘：同一 alarmId 的同一状态不会重复写库。
+    m_storage->storeAlarm(alarm);
 
     appendAlarmHistoryRow(alarm);  // 所有事件都进历史表(产生、消除等所有警告)
 

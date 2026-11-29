@@ -8,6 +8,7 @@
 #include <QtCore/QVector>
 #include <QtWidgets/QMainWindow>
 
+class QCloseEvent;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -17,6 +18,7 @@ class QTimer;
 
 namespace devicescope::client {
 class NetworkClient;
+class StorageClient;
 class TelemetryQueue;
 }
 
@@ -27,7 +29,10 @@ class MainWindow final : public QMainWindow
     Q_OBJECT
 
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    explicit MainWindow(const QString &dbPath = QString(), QWidget *parent = nullptr);
+
+protected:
+    void closeEvent(QCloseEvent *event) override; // 退出前刷空并关闭存储线程
 
 private:
     // ---------- 初始化 ----------
@@ -69,6 +74,7 @@ private:
     // ---------- 业务对象（非拥有/外部注入） ----------
     devicescope::client::NetworkClient *m_network = nullptr;   // 网络客户端：连接/断开入口
     devicescope::client::TelemetryQueue *m_telemetry = nullptr; // 遥测队列：工作线程写入、UI 线程消费
+    devicescope::client::StorageClient *m_storage = nullptr;   // 存储：独立线程中的 SQLite 写入
 
     // ---------- 连接参数输入 ----------
     QLineEdit *m_hostEdit = nullptr;    // 主机地址输入框
@@ -83,6 +89,7 @@ private:
     QLabel *m_deviceLabel = nullptr;    // 设备信息（型号/ID 等）
     QLabel *m_statsLabel = nullptr;     // 收发统计（累计样本数、速率等）
     QLabel *m_droppedLabel = nullptr;   // 丢弃计数（与 m_shownDropped 配合，只显示增量/当前值）
+    QLabel *m_storageLabel = nullptr;   // 存储写入行数与队列丢弃数
 
     // ---------- 实时数据页控件 ----------
     QTableWidget *m_telemetryTable = nullptr; // 历史/滚动样本表格
@@ -98,6 +105,7 @@ private:
     QPushButton *m_resetButton = nullptr;     // 复位按钮
     QTableWidget *m_commandTable = nullptr;   // 命令历史表格
     QHash<quint32, int> m_commandRows;        // requestId -> 命令历史行号
+    QHash<quint32, devicescope::protocol::CommandId> m_commandIds; // requestId -> 命令类型（用于落盘）
     bool m_commandInFlight = false;           // 是否有命令尚未收到终态（当前是否有一条命令已经发出去了，但还没有收到最终结果）
     devicescope::client::ConnectionState m_currentState
         = devicescope::client::ConnectionState::Disconnected;  // 当前连接状态

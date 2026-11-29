@@ -28,6 +28,8 @@ public:
 
     // UI 通过该队列批量取出遥测数据（队列本身线程安全）。
     TelemetryQueue *telemetryQueue() { return &m_telemetry; }
+    // 存储线程通过该队列批量取出遥测数据；与 UI 队列互相独立，避免争抢。
+    TelemetryQueue *storageTelemetryQueue() { return &m_storageTelemetry; }
 
 signals:
     void connectionStateChanged(devicescope::client::ConnectionState state);  // 连接状态变化：Disconnected/Connecting/Connected 等
@@ -50,6 +52,7 @@ signals:
 
 private:
     TelemetryQueue m_telemetry; // 线程安全遥测队列；先于 worker 声明，保证生命周期覆盖
+    TelemetryQueue m_storageTelemetry{8192}; // 存储专用遥测队列，满时丢最旧并计数
     QThread m_thread;       // 工作线程，承载 ConnectionWorker 的事件循环
     ConnectionWorker *m_worker = nullptr;   // 实际干活的 worker，运行在 m_thread 中
 };

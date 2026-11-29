@@ -212,6 +212,7 @@ class ClientNetworkTest final : public QObject
 
 private slots:
     void connectAndDisconnectCycles();
+    void telemetryFillsBothQueues();
     void failedConnectionReportsError();
     void commandBurstMatchesAcks();
     void outOfOrderAcksMatchCommands();
@@ -250,6 +251,22 @@ void ClientNetworkTest::connectAndDisconnectCycles()
     }
 
     QCOMPARE(errorSpy.count(), 0);
+}
+
+void ClientNetworkTest::telemetryFillsBothQueues()
+{
+    SimulatorServer server(makeConfig());
+    QVERIFY(server.listen());
+
+    NetworkClient client;
+    QSignalSpy stateSpy(&client, &NetworkClient::connectionStateChanged);
+    client.connectToHost(QStringLiteral("127.0.0.1"), server.port());
+    QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(lastState(stateSpy)),
+                              static_cast<int>(ConnectionState::Connected), 3000);
+
+    // UI 队列和存储队列各自独立，都应收到遥测。
+    QTRY_VERIFY_WITH_TIMEOUT(client.telemetryQueue()->size() > 0, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(client.storageTelemetryQueue()->size() > 0, 3000);
 }
 
 void ClientNetworkTest::failedConnectionReportsError()

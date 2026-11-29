@@ -23,9 +23,11 @@ constexpr qint64 kStableConnectionMs = 10000; // 连接稳定该时间后重置�
 constexpr int kReconnectBackoffMs[] = {1000, 2000, 4000, 8000, 16000, 30000};
 } // namespace
 
-ConnectionWorker::ConnectionWorker(TelemetryQueue *telemetry, QObject *parent)
+ConnectionWorker::ConnectionWorker(TelemetryQueue *telemetry,
+                                   TelemetryQueue *storageTelemetry, QObject *parent)
     : QObject(parent)
     , m_telemetry(telemetry)
+    , m_storageTelemetry(storageTelemetry)
 {
 }
 
@@ -342,10 +344,10 @@ quint32 ConnectionWorker::nextRequestId()
     return id;
 }
 
-// 解码 TELEMETRY 并写入线程安全队列；负载格式错误只记录，不断开连接。
+// 解码 TELEMETRY 并写入 UI 队列和存储队列；负载格式错误只记录，不断开连接。
 void ConnectionWorker::handleTelemetry(const DecodedMessage &message)
 {
-    if (m_state != ConnectionState::Connected || m_telemetry == nullptr) {
+    if (m_state != ConnectionState::Connected) {
         return;
     }
 
@@ -354,7 +356,12 @@ void ConnectionWorker::handleTelemetry(const DecodedMessage &message)
         qWarning() << "TELEMETRY 解析失败";
         return;
     }
-    m_telemetry->push(telemetry.value());
+    if (m_telemetry != nullptr) {
+        m_telemetry->push(telemetry.value());
+    }
+    if (m_storageTelemetry != nullptr) {
+        m_storageTelemetry->push(telemetry.value());
+    }
 }
 
 // 解码 ALARM 并通过信号上报 UI；报警不经过遥测队列，不受丢弃策略影响。

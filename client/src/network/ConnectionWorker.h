@@ -23,7 +23,8 @@ class ConnectionWorker final : public QObject
     Q_OBJECT
 
 public:
-    explicit ConnectionWorker(TelemetryQueue *telemetry, QObject *parent = nullptr);
+    explicit ConnectionWorker(TelemetryQueue *telemetry, TelemetryQueue *storageTelemetry,
+                              QObject *parent = nullptr);
 
 public slots:
     void start(); // 线程启动后创建 socket
@@ -76,6 +77,7 @@ private:
 
     QTcpSocket *m_socket = nullptr; // 网络 socket，生命周期由 worker 管理
     TelemetryQueue *m_telemetry = nullptr; // 线程安全遥测队列，由 NetworkClient 持有
+    TelemetryQueue *m_storageTelemetry = nullptr; // 存储专用遥测队列，由 NetworkClient 持有
     devicescope::protocol::StreamDecoder m_decoder; // 流式协议解码器
     ConnectionState m_state = ConnectionState::Disconnected; // 当前连接状态
     quint32 m_nextRequestId = 1; // 下一个请求 ID
