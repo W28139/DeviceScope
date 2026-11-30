@@ -1,12 +1,14 @@
-#include "SimulatorSession.h"  
+#include "SimulatorSession.h"
 
-#include "Logging.h"  
+#include "Logging.h"
 
-#include "devicescope/protocol/Codec.h"  
-#include "devicescope/protocol/Message.h"  
+#include "devicescope/protocol/Codec.h"
+#include "devicescope/protocol/Crc32.h"
+#include "devicescope/protocol/Message.h"
 
-#include <QtCore/QDateTime>  
-#include <QtCore/QLoggingCategory>  
+#include <QtCore/QDataStream>
+#include <QtCore/QDateTime>
+#include <QtCore/QLoggingCategory>
 #include <QtNetwork/QTcpSocket>  
 
 namespace devicescope::simulator {
@@ -18,6 +20,7 @@ SimulatorSession::SimulatorSession(QTcpSocket *socket, const SimulatorConfig &co
     : QObject(parent)  // 以父对象管理生命周期
     , m_socket(socket)  // 保存连接
     , m_device(config.seed)  // 用配置种子初始化设备模型
+    , m_fault(config.fault)  // 复制故障配置，计数在会话内消耗
     , m_rateHz(config.rateHz)  // 保存遥测频率
     , m_id(id)  // 保存会话 ID
 {
@@ -116,6 +119,19 @@ void SimulatorSession::handleMessage(const DecodedMessage &message)
         qCInfo(lcSimulator) << "session" << m_id << "handshake from"
                             << request.value().clientName;  // 记录客户端名
         m_telemetryTimer.start();  // 握手后开始周期发遥测
+
+        if (m_fault.alarmCycle) {  // 强制产生一条报警，1 秒后清除
+            sendForcedAlarm(AlarmState::Raised, QStringLiteral("强制过温报警"));
+            QTimer::singleShot(1000, this, [this] {
+                if (!m_closing) {
+                    sendForcedAlarm(AlarmState::Cleared, QStringLiteral("强制报警清除"));
+                }
+            });
+        }
+        if (m_fault.disconnect) {  // 握手完成后主动断开，用于验证客户端重连
+            qCWarning(lcSimulator) << "session" << m_id << "fault: disconnect after handshake";
+            QTimer::singleShot(200, this, [this] { close(); });
+        }
         return;
     }
 
@@ -187,6 +203,11 @@ void SimulatorSession::onTelemetryTick()
         return;
     }
 
+    if (m_fault.oversize && !m_oversizeSent) {  // 首次遥测时注入一次超长长度字段
+        m_oversizeSent = true;
+        sendOversizeOnce();
+    }
+
     const quint64 timestampMs = static_cast<quint64>(QDateTime::currentMSecsSinceEpoch());  // 当前 UTC 毫秒
     const DeviceModel::Sample sample = m_device.sample(timestampMs);  // 采样一次
 
@@ -206,12 +227,90 @@ void SimulatorSession::onTelemetryTick()
 void SimulatorSession::sendFrame(MessageType type, quint16 flags, quint32 requestId,
                                  const QByteArray &payload)
 {
+    if (m_closing || m_socket == nullptr) {
+        return;
+    }
+
     const auto frame = encode(type, flags, requestId, payload);  // 编出完整报文（头+体）
     if (!frame.hasValue()) {  // 编码失败
         qCWarning(lcSimulator) << "session" << m_id << "encode failed";
         return;
     }
-    m_socket->write(frame.value());  // 写入 socket 发送
+    QByteArray bytes = frame.value();
+
+    // HELLO 响应不参与丢弃/CRC 故障，否则客户端永远无法完成握手。
+    if (type != MessageType::Hello) {
+        if (m_fault.dropFrames > 0) {
+            --m_fault.dropFrames;
+            qCWarning(lcSimulator) << "session" << m_id << "fault: drop frame";
+            return;
+        }
+        if (m_fault.crcErrors > 0) {
+            --m_fault.crcErrors;
+            if (!bytes.isEmpty()) {  // 破坏最后一个字节（负载 CRC），客户端会丢弃整包
+                bytes[bytes.size() - 1] = static_cast<char>(bytes.at(bytes.size() - 1) ^ 0x5A);
+            }
+            qCWarning(lcSimulator) << "session" << m_id << "fault: corrupt payload crc";
+        }
+    }
+
+    if (m_fault.delayMs > 0) {  // 每帧独立延迟，保证延迟时长确定
+        QTimer::singleShot(m_fault.delayMs, this, [this, bytes] {
+            if (!m_closing) {
+                writeBytes(bytes);
+            }
+        });
+        return;
+    }
+    writeBytes(bytes);
+}
+
+void SimulatorSession::writeBytes(const QByteArray &data)
+{
+    if (m_closing || m_socket == nullptr) {
+        return;
+    }
+
+    const int segments = qMax(1, m_fault.splitSegments);
+    if (segments == 1) {
+        m_socket->write(data);
+        m_socket->flush();
+        return;
+    }
+
+    // 拆成 segments 段写入；TCP 可能再合并，但客户端解包逻辑必须能处理。
+    const int chunkSize = qMax(1, (data.size() + segments - 1) / segments);
+    for (int offset = 0; offset < data.size(); offset += chunkSize) {
+        m_socket->write(data.mid(offset, chunkSize));
+        m_socket->flush();
+    }
+}
+
+void SimulatorSession::sendOversizeOnce()
+{
+    // 手工构造 22 字节报文头：Magic 合法、Header CRC 正确，但长度超过 1 MiB，
+    // 客户端在 decodeHeader 阶段就会判定为致命流错误并断开。
+    QByteArray header;
+    QDataStream out(&header, QIODevice::WriteOnly);
+    out.setByteOrder(QDataStream::BigEndian);
+    out << quint16(0x4453) << quint8(1)
+        << quint8(static_cast<quint8>(MessageType::Telemetry)) << quint16(0)
+        << quint32(0) << quint32(1024u * 1024u + 1u);
+    out << crc32(header) << quint32(0);
+
+    qCWarning(lcSimulator) << "session" << m_id << "fault: send oversize length";
+    m_socket->write(header);
+    m_socket->flush();
+}
+
+void SimulatorSession::sendForcedAlarm(AlarmState state, const QString &text)
+{
+    const Alarm alarm{9001, 1001, AlarmSeverity::Critical,
+                      static_cast<quint64>(QDateTime::currentMSecsSinceEpoch()), state, text};
+    const auto payload = encodeAlarm(alarm);
+    if (payload.hasValue()) {
+        sendFrame(MessageType::Alarm, kFlagNone, 0, payload.value());
+    }
 }
 
 void SimulatorSession::sendError(quint32 requestId, quint16 code, const QString &text)

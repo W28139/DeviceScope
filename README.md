@@ -7,7 +7,7 @@
 - **DeviceScope Client**：Qt Widgets 桌面客户端，负责连接、遥测展示、控制命令、报警、历史数据和日志；
 - **Device Simulator**：设备模拟器，负责生成遥测、响应命令、产生报警和注入故障。
 
-当前进度：**步骤 12（日志系统）**。客户端可连接模拟器并完成 HELLO 握手；支持 2 秒心跳、6 秒无报文判定假死、命令 3 秒超时、指数退避自动重连（手动断开不重连）。网络线程将有界队列中的遥测批量交给 UI，实时监控页以 50 ms 刷新当前值与最近 200 条记录，并显示收包/丢弃统计；控制面板支持启动/停止/复位（停止与复位需确认），命令状态由 requestId 驱动，展示发送中/成功/被拒绝/失败/超时、端到端延迟和命令历史。报警页按 alarmId 去重，活动报警表随 raise/clear 增删，历史表保留事件、按等级着色，并写入运行日志。遥测、报警和命令记录批量写入 SQLite（WAL，500 行或 1 秒单事务），启动时清理 7 天前的遥测；历史页按时间范围分页查询遥测（每页 100/1000 条），可导出当前页 CSV。运行日志按 `app.net / app.proto / app.db / app.ui` 分类，同时输出到控制台和 `AppDataLocation/logs/app.log`，超过 5 MB 滚动并保留 `app.log.1`；日志页实时显示日志，支持按级别和文本过滤。
+当前进度：**步骤 14（稳定性与性能测试）**。客户端可连接模拟器并完成 HELLO 握手；支持 2 秒心跳、6 秒无报文判定假死、命令 3 秒超时、指数退避自动重连（手动断开不重连）。网络线程将有界队列中的遥测批量交给 UI，实时监控页以 50 ms 刷新当前值与最近 200 条记录，并显示收包/丢弃统计；控制面板支持启动/停止/复位（停止与复位需确认），命令状态由 requestId 驱动，展示发送中/成功/被拒绝/失败/超时、端到端延迟和命令历史。报警页按 alarmId 去重，活动报警表随 raise/clear 增删，历史表保留事件、按等级着色，并写入运行日志。遥测、报警和命令记录批量写入 SQLite（WAL，500 行或 1 秒单事务），启动时清理 7 天前的遥测；历史页按时间范围分页查询遥测（每页 100/1000 条），可导出当前页 CSV。运行日志按 `app.net / app.proto / app.db / app.ui` 分类，同时输出到控制台和 `AppDataLocation/logs/app.log`，超过 5 MB 滚动并保留 `app.log.1`；日志页实时显示日志，支持按级别和文本过滤。模拟器支持命令行故障注入（延迟、拆包、CRC 错误、丢包、断线、超长包、强制报警），集成测试通过 QProcess 启动真实模拟器覆盖上述异常场景；稳定性程序以 100 Hz 运行 5 分钟并采集 RSS、数据库大小与收包/丢弃计数。
 
 ## 文档
 
@@ -58,7 +58,24 @@ cmake --build --preset linux-release -j
 
 - `--rate <hz>`：遥测频率，默认 10 Hz；
 - `--seed <n>`：随机噪声种子，默认 1，便于复现；
-- `--log-level <level>`：`debug`、`info`、`warning`、`critical`，默认 `info`。
+- `--log-level <level>`：`debug`、`info`、`warning`、`critical`，默认 `info`；
+- `--port 0`：由系统分配随机端口，启动后向 stdout 打印 `LISTENING <port>`，供集成测试解析。
+
+### 故障注入
+
+`--fault` 可重复使用，所有故障只影响握手完成后的业务帧（HELLO 响应除外），模拟器本身保持运行：
+
+| 参数 | 现象 |
+|---|---|
+| `--fault delay=<ms>` | 每个业务帧延迟发送，可用于触发命令 3 秒超时 |
+| `--fault split=<n>` | 每个出站帧拆成 n 段发送，客户端应能正确重组 |
+| `--fault crc=<n>` | 接下来 n 个业务帧负载 CRC 被破坏，客户端丢弃坏包后继续 |
+| `--fault drop=<n>` | 接下来 n 个业务帧被丢弃 |
+| `--fault disconnect` | 握手成功后主动断开，触发客户端自动重连 |
+| `--fault oversize` | 握手后发送一次长度字段超限的报文头，客户端按致命流错误断开 |
+| `--fault alarm=cycle` | 握手后立即产生报警，1 秒后清除 |
+
+示例：`./build/linux-debug/bin/devicescope-simulator --port 0 --rate 50 --fault split=4 --fault crc=3`
 
 模拟器现在按 DeviceScope 协议通信（不再回显任意文本），可用测试套件验证：
 
@@ -85,6 +102,17 @@ ctest --preset linux-debug -R simulator --output-on-failure
 ```bash
 ctest --preset linux-debug --output-on-failure
 ```
+
+- `integration`：QProcess 启动真实模拟器，覆盖握手、遥测、命令、超时、断线重连、CRC 错误、拆包、超长包、报警和落库查询；
+- `stability_smoke`：稳定性程序跑 5 秒冒烟，确认 100 Hz 下收包和落库正常。
+
+完整 5 分钟稳定性测试（输出 CSV，不进入默认 CTest）：
+
+```bash
+./build/linux-debug/bin/devicescope-stability --seconds 300 --rate 100 --csv stability.csv
+```
+
+测试环境与实测结果见 [docs/test-report.md](docs/test-report.md)。
 
 ## 目录结构
 

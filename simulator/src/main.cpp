@@ -8,6 +8,7 @@
 #include <QtNetwork/QHostAddress>
 
 #include <csignal>
+#include <cstdio>
 
 namespace {
 
@@ -16,6 +17,53 @@ volatile std::sig_atomic_t g_stopRequested = 0;
 void handleSignal(int)
 {
     g_stopRequested = 1;
+}
+
+// 解析一条 --fault 参数，返回 false 时 outError 带原因。
+bool applyFault(const QString &spec, devicescope::simulator::FaultConfig &fault,
+                QString *outError)
+{
+    const QString key = spec.section(QLatin1Char('='), 0, 0).trimmed();
+    const QString value = spec.section(QLatin1Char('='), 1).trimmed();
+
+    auto readInt = [&](int min, int max, int *out) {
+        bool ok = false;
+        const int number = value.toInt(&ok);
+        if (!ok || number < min || number > max) {
+            *outError = QStringLiteral("invalid fault value: %1").arg(spec);
+            return false;
+        }
+        *out = number;
+        return true;
+    };
+
+    if (key == QStringLiteral("delay")) {
+        return readInt(0, 60000, &fault.delayMs);
+    }
+    if (key == QStringLiteral("split")) {
+        return readInt(2, 64, &fault.splitSegments);
+    }
+    if (key == QStringLiteral("crc")) {
+        return readInt(1, 100000, &fault.crcErrors);
+    }
+    if (key == QStringLiteral("drop")) {
+        return readInt(1, 100000, &fault.dropFrames);
+    }
+    if (key == QStringLiteral("disconnect")) {
+        fault.disconnect = true;
+        return true;
+    }
+    if (key == QStringLiteral("oversize")) {
+        fault.oversize = true;
+        return true;
+    }
+    if (key == QStringLiteral("alarm") && value == QStringLiteral("cycle")) {
+        fault.alarmCycle = true;
+        return true;
+    }
+
+    *outError = QStringLiteral("unknown fault: %1").arg(spec);
+    return false;
 }
 
 bool applyLogLevel(const QString &level)
@@ -67,8 +115,14 @@ int main(int argc, char *argv[])
         QStringLiteral("log-level"),
         QStringLiteral("Log level: debug, info, warning, critical."),
         QStringLiteral("level"), QStringLiteral("info"));
+    const QCommandLineOption faultOption(
+        QStringLiteral("fault"),
+        QStringLiteral("Fault injection, repeatable: delay=<ms>, split=<n>, crc=<n>, "
+                       "drop=<n>, disconnect, oversize, alarm=cycle."),
+        QStringLiteral("spec"));
 
-    parser.addOptions({hostOption, portOption, rateOption, seedOption, logLevelOption});
+    parser.addOptions({hostOption, portOption, rateOption, seedOption, logLevelOption,
+                       faultOption});
     parser.process(app);
 
     if (!applyLogLevel(parser.value(logLevelOption).toLower())) {
@@ -107,10 +161,22 @@ int main(int argc, char *argv[])
     config.rateHz = rate;
     config.seed = seed;
 
+    for (const QString &spec : parser.values(faultOption)) {
+        QString error;
+        if (!applyFault(spec, config.fault, &error)) {
+            qCritical().noquote() << error;
+            return 2;
+        }
+    }
+
     devicescope::simulator::SimulatorServer server(config);
     if (!server.listen()) {
         return 1;
     }
+
+    // 集成测试依赖这一行拿到随机端口；显式写 stdout 并刷新，避免被日志缓冲影响。
+    std::fprintf(stdout, "LISTENING %u\n", static_cast<unsigned>(server.port()));
+    std::fflush(stdout);
 
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);

@@ -136,3 +136,59 @@ target_link_libraries(devicescope_logging_tests
 devicescope_set_warnings(devicescope_logging_tests)
 
 add_test(NAME logging COMMAND devicescope_logging_tests)
+
+# 故障集成测试：QProcess 启动真实模拟器，覆盖正常链路与故障注入场景
+add_executable(devicescope_integration_tests
+    test_fault_integration.cpp
+)
+
+target_link_libraries(devicescope_integration_tests
+    PRIVATE
+        Qt6::Test
+        devicescope_client_core
+        devicescope_storage
+)
+
+# 模拟器可执行文件路径在编译期注入，测试运行时直接启动它
+target_compile_definitions(devicescope_integration_tests
+    PRIVATE
+        DEVICESCOPE_SIMULATOR_PATH="$<TARGET_FILE:devicescope_simulator>"
+)
+
+add_dependencies(devicescope_integration_tests devicescope_simulator)
+
+devicescope_set_warnings(devicescope_integration_tests)
+
+add_test(NAME integration COMMAND devicescope_integration_tests)
+set_tests_properties(integration PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
+# 稳定性测试程序：默认运行 5 分钟并输出 CSV；这里只跑 5 秒冒烟
+add_executable(devicescope_stability
+    stability_main.cpp
+)
+
+target_link_libraries(devicescope_stability
+    PRIVATE
+        devicescope_client_core
+        devicescope_storage
+        devicescope_simulator_core
+)
+
+devicescope_set_warnings(devicescope_stability)
+
+set_target_properties(devicescope_stability PROPERTIES
+    OUTPUT_NAME devicescope-stability
+)
+
+add_test(NAME stability_smoke
+    COMMAND $<TARGET_FILE:devicescope_stability> --seconds 5 --rate 100
+            --csv ${CMAKE_BINARY_DIR}/stability-smoke.csv
+)
+set_tests_properties(stability_smoke PROPERTIES
+    TIMEOUT 60
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    LABELS stability
+)
