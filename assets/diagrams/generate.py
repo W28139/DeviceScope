@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 DeviceScope 架构与时序图（SVG + PNG）。
+"""生成 DeviceScope 架构与时序图（SVG）。
 
 用法：python3 assets/diagrams/generate.py
 依赖：matplotlib、中文字体 Droid Sans Fallback。
@@ -80,11 +80,9 @@ def note(ax, x, y, w, h, text, fs=7.6, fc="#fffde7", ec="#b0a04a", ha="center"):
 
 def save(fig, name):
     OUT.mkdir(parents=True, exist_ok=True)
-    for ext in ("svg", "png"):
-        fig.savefig(OUT / f"{name}.{ext}", bbox_inches="tight",
-                    facecolor="white", dpi=170)
+    fig.savefig(OUT / f"{name}.svg", bbox_inches="tight", facecolor="white")
     plt.close(fig)
-    print(f"wrote {OUT / name}.svg / .png")
+    print(f"wrote {OUT / name}.svg")
 
 
 def draw_architecture():

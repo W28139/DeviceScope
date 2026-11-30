@@ -50,35 +50,33 @@ python3 assets/diagrams/generate.py
 
 ## 4. 连接状态机
 
-```mermaid
-stateDiagram-v2
-    [*] --> Disconnected
-    Disconnected --> Connecting: connectToHost
-    Connecting --> Handshaking: TCP 已连接 / 发送 HELLO
-    Handshaking --> Connected: HELLO 响应 OK
-    Handshaking --> Error: HELLO 失败或格式错误
-    Connecting --> Error: 首次连接失败
-    Connected --> Disconnecting: 用户手动断开
-    Disconnecting --> Disconnected: socket 关闭
-    Connected --> Error: 断线 / 协议致命错误
-    Error --> Connecting: 自动重连（指数退避）
-    Error --> Disconnected: 用户清除
-```
+状态共 6 个：`Disconnected`、`Connecting`、`Handshaking`、`Connected`、`Disconnecting`、`Error`。
+程序启动后进入 `Disconnected`，其余转移如下：
+
+| 当前状态 | 事件 | 下一状态 |
+|---|---|---|
+| `Disconnected` | `connectToHost` | `Connecting` |
+| `Connecting` | TCP 已连接，发送 HELLO | `Handshaking` |
+| `Handshaking` | HELLO 响应 OK | `Connected` |
+| `Handshaking` | HELLO 失败或格式错误 | `Error` |
+| `Connecting` | 首次连接失败 | `Error` |
+| `Connected` | 用户手动断开 | `Disconnecting` |
+| `Disconnecting` | socket 关闭 | `Disconnected` |
+| `Connected` | 断线 / 协议致命错误 | `Error` |
+| `Error` | 自动重连（指数退避） | `Connecting` |
+| `Error` | 用户清除 | `Disconnected` |
 
 自动重连退避为 1、2、4、8、16、30 秒封顶，叠加 ±20% 抖动；连接稳定 10 秒后重置计数。
 手动断开不会触发重连。
 
 ## 5. 存储与历史查询
 
-```mermaid
-flowchart LR
-    A[网络线程] -->|push| B[存储队列 8192]
-    B -->|drain| C[StorageWorker 内存缓冲]
-    C -->|累计 500 行或 1 秒| D[单个事务：INSERT]
-    D --> E[(SQLite WAL)]
-    E -->|独立只读连接| F[HistoryRepository]
-    F --> G[分页查询 / CSV 导出]
-```
+数据从网络线程到磁盘再到查询界面，路径如下：
+
+1. 网络线程把解出的遥测 `push` 到存储队列（容量 8192）；
+2. `StorageWorker` 从队列 `drain` 到内存缓冲；
+3. 缓冲累计 500 行，或距首行已积压 1 秒时，开启单个事务批量 `INSERT` 写入 SQLite（WAL）；
+4. `HistoryRepository` 通过独立的只读连接做分页查询 / CSV 导出。
 
 - 遥测走存储队列，可丢弃并计数；报警和命令直接投递到存储线程，不丢弃；
 - 数据库位于 `QStandardPaths::AppDataLocation/devicescope.db`，可用 `--db` 覆盖；

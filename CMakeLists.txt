@@ -52,11 +52,6 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 
-if(UNIX AND NOT APPLE)
-    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/devicescope.desktop
-            DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-endif()
-
 # Windows：安装后调用 windeployqt 收集 Qt 运行库和平台插件
 if(WIN32)
     find_program(WINDEPLOYQT_EXECUTABLE windeployqt

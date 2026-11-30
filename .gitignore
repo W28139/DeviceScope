@@ -24,4 +24,7 @@ logs/
 .DS_Store
 Thumbs.db
 
-docs/
+# 个人/过程文档（保留在本地，不纳入版本库）
+docs/面试准备.md
+docs/DeviceScope-开发计划.md
+docs/DeviceScope-开发步骤.md

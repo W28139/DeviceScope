@@ -210,9 +210,8 @@ cpack --preset windows-release
 │       └── ui/              # 主窗口与各页面
 ├── tests/                   # 单元、集成、稳定性测试
 ├── docs/                    # 协议、测试报告与稳定性原始数据
-├── assets/                  # 架构/时序图（SVG/PNG）与生成脚本
+├── assets/                  # 架构/时序图（SVG）与生成脚本
 ├── ARCHITECTURE.md          # 线程模型、时序图、状态机
-└── packaging/               # Linux 桌面入口
 ```
 
 ## 已知限制

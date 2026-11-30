@@ -106,7 +106,6 @@ cpack --preset linux-release
 ```text
 usr/bin/devicescope-client
 usr/bin/devicescope-simulator
-usr/share/applications/devicescope.desktop
 usr/share/doc/DeviceScope/README.md
 usr/share/doc/DeviceScope/protocol.md
 ```
