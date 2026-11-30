@@ -23,7 +23,7 @@ enum class LogLevel : int {
     Critical = 3,
 };
 
-// 传给日志页的一条记录。
+// 传给日志页的一条记录
 struct LogEntry {
     QString time;      // "yyyy-MM-dd HH:mm:ss.zzz"
     LogLevel level = LogLevel::Info;
