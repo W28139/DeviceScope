@@ -90,3 +90,39 @@ ctest --preset linux-debug --output-on-failure
 
 100 Hz 连续运行 5 分钟期间，客户端保持连接稳定，内存无持续增长，UI 与存储均无丢弃，
 遥测全部落盘。当前实现满足步骤 14 的验收标准。
+
+## 4. 打包验证（步骤 15）
+
+### Linux DEB
+
+```bash
+cmake --preset linux-release
+cmake --build --preset linux-release -j
+cpack --preset linux-release
+```
+
+产物：`build/linux-release/devicescope_0.1.0_amd64.deb`（约 170 KB），内容：
+
+```text
+usr/bin/devicescope-client
+usr/bin/devicescope-simulator
+usr/share/applications/devicescope.desktop
+usr/share/doc/DeviceScope/README.md
+usr/share/doc/DeviceScope/protocol.md
+```
+
+`dpkg-shlibdeps` 自动生成的依赖包含 Qt Core/Gui/Network/Sql/Widgets，并显式补充了
+SQLite 运行时插件 `libqt6sql6-sqlite`。将 DEB 解包到临时目录后，用 `env -i` 清空环境变量运行：
+
+- `devicescope-simulator --help` 正常退出；
+- `devicescope-client --help` 正常退出；
+- 客户端启动后成功打开 `--db` 指定的 SQLite 数据库（日志出现 `storage ready`），
+  证明运行包不依赖开发环境。
+
+### Windows ZIP
+
+已添加 `windows-debug` / `windows-release` 预设、CPack ZIP 以及安装阶段调用
+`windeployqt` 的脚本；产物为 `devicescope-0.1.0-windows.zip`。
+
+当前开发机为 WSL2 Linux，没有 Windows/MSVC/Qt for Windows 工具链，**Windows 构建与 ZIP
+未实机验证**，README 中的 PowerShell 步骤待在有 Windows 环境时执行。

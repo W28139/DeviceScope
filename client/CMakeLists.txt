@@ -83,3 +83,8 @@ devicescope_set_warnings(devicescope_client)
 set_target_properties(devicescope_client PROPERTIES
     OUTPUT_NAME devicescope-client
 )
+
+# 安装到标准 bin 目录，供 CPack 打包
+install(TARGETS devicescope_client
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)

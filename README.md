@@ -1,69 +1,109 @@
 # DeviceScope
 
-基于 C++20 和 Qt 6 的跨平台设备监控与调试工作站。
+基于 **C++20 + Qt 6** 的跨平台设备监控与调试工作站。项目包含一个桌面客户端和一个设备模拟器，通过自定义二进制 TCP 协议通信，覆盖实时遥测、控制命令、报警、历史数据、日志和故障注入的完整链路。
 
-项目由两个可执行程序组成：
+> 项目状态：P0 功能已完成。Linux 下构建、测试和 DEB 打包均已验证；Windows 构建与 ZIP 打包脚本已提供，尚未实机验证。
 
-- **DeviceScope Client**：Qt Widgets 桌面客户端，负责连接、遥测展示、控制命令、报警、历史数据和日志；
-- **Device Simulator**：设备模拟器，负责生成遥测、响应命令、产生报警和注入故障。
+## 功能概览
 
-当前进度：**步骤 14（稳定性与性能测试）**。客户端可连接模拟器并完成 HELLO 握手；支持 2 秒心跳、6 秒无报文判定假死、命令 3 秒超时、指数退避自动重连（手动断开不重连）。网络线程将有界队列中的遥测批量交给 UI，实时监控页以 50 ms 刷新当前值与最近 200 条记录，并显示收包/丢弃统计；控制面板支持启动/停止/复位（停止与复位需确认），命令状态由 requestId 驱动，展示发送中/成功/被拒绝/失败/超时、端到端延迟和命令历史。报警页按 alarmId 去重，活动报警表随 raise/clear 增删，历史表保留事件、按等级着色，并写入运行日志。遥测、报警和命令记录批量写入 SQLite（WAL，500 行或 1 秒单事务），启动时清理 7 天前的遥测；历史页按时间范围分页查询遥测（每页 100/1000 条），可导出当前页 CSV。运行日志按 `app.net / app.proto / app.db / app.ui` 分类，同时输出到控制台和 `AppDataLocation/logs/app.log`，超过 5 MB 滚动并保留 `app.log.1`；日志页实时显示日志，支持按级别和文本过滤。模拟器支持命令行故障注入（延迟、拆包、CRC 错误、丢包、断线、超长包、强制报警），集成测试通过 QProcess 启动真实模拟器覆盖上述异常场景；稳定性程序以 100 Hz 运行 5 分钟并采集 RSS、数据库大小与收包/丢弃计数。
+- **二进制协议**：22 字节固定报文头、CRC32 校验、1 MiB 负载上限、支持粘包/半包/坏包重同步的流式解包。
+- **设备模拟器**：可配置频率的遥测生成（正弦 + 噪声）、命令处理、带滞回的过温报警、命令行故障注入。
+- **桌面客户端**：连接管理、实时监控、控制面板、报警、历史查询与 CSV 导出、运行日志。
+- **可靠通信**：2 秒心跳、6 秒假死检测、命令 3 秒超时、指数退避自动重连（手动断开不重连）。
+- **有界队列**：UI 和存储各用一条独立队列，满时丢弃最旧遥测并计数，保证内存有界。
+- **数据持久化**：SQLite（WAL）批量事务写入，启动时清理 7 天前数据，支持分页查询与 CSV 导出。
+- **可观测性**：分类日志同时输出控制台和滚动文件，客户端内可实时筛选查看。
+- **测试**：11 个 CTest 套件，含真实进程级故障集成测试和 5 分钟稳定性测试。
 
-## 文档
+## 架构
 
-- [开发计划](docs/DeviceScope-开发计划.md)：定位、范围、架构、协议、测试与最终验收标准；
-- [开发步骤](docs/DeviceScope-开发步骤.md)：按依赖顺序排列的 17 个开发步骤及每步验收标准；
-- [协议定义](docs/protocol.md)：报文格式、CRC32、消息类型与负载布局。
+![DeviceScope 架构](assets/images/architecture.svg)
 
-## 环境要求
+- **主线程（UI）**：`MainWindow` + `NetworkClient` 门面，每 50 ms 批量刷新，表格保留最近 200 条；
+- **网络线程**：`ConnectionWorker` 独占 socket，负责握手、心跳、解包、命令超时和重连；
+- **存储线程**：`StorageWorker` 使用独立 SQLite 连接，500 行或 1 秒单事务提交；
+- **模拟器进程**：`SimulatorServer` 为每个连接创建 `SimulatorSession`，`DeviceModel` 生成遥测和报警；
+- **有界队列**：UI 队列容量 4096、存储队列 8192，满时丢最旧遥测；报警和命令不经过可丢弃队列。
 
-- CMake 3.21 或更高；
-- 支持 C++20 的编译器：GCC 11+、Clang 14+ 或 MSVC 19.29+；
-- Qt 6.4 或更高，至少包含 Core、Widgets、Network、Sql、Test 模块；
-- Ninja（推荐）；
-- Linux 桌面环境或 WSL2 + WSLg；Windows 使用 Qt MSVC/MinGW 套件。
+线程模型、连接/遥测/命令时序、重连状态机和故障注入位置详见
+[架构文档](ARCHITECTURE.md)。
 
-Ubuntu / WSL2 (Ubuntu 24.04) 安装命令：
+## 快速开始
+
+### 环境要求
+
+- CMake 3.25+（`CMakePresets.json` 使用 version 6）
+- 支持 C++20 的编译器：GCC 11+、Clang 14+ 或 MSVC 19.29+
+- Qt 6.4+：Core、Widgets、Network、Sql、Test
+- Ninja
+
+Ubuntu / WSL2（Ubuntu 24.04）：
 
 ```bash
 sudo apt install build-essential cmake ninja-build \
     qt6-base-dev qt6-base-dev-tools libqt6sql6-sqlite
 ```
 
-## 构建
+### 构建与测试
 
 ```bash
 cmake --preset linux-debug
 cmake --build --preset linux-debug -j
+ctest --preset linux-debug --output-on-failure
 ```
 
-构建产物位于 `build/linux-debug/bin/`。
+产物位于 `build/linux-debug/bin/`。
 
-Release 构建：
+### 启动
+
+终端 1，启动模拟器（默认监听 `127.0.0.1:9000`，10 Hz）：
 
 ```bash
-cmake --preset linux-release
-cmake --build --preset linux-release -j
+./build/linux-debug/bin/devicescope-simulator --rate 10
 ```
 
-## 运行
-
-启动模拟器（默认监听 `127.0.0.1:9000`）：
+终端 2，启动客户端：
 
 ```bash
-./build/linux-debug/bin/devicescope-simulator --host 127.0.0.1 --port 9000 --rate 10
+./build/linux-debug/bin/devicescope-client
 ```
 
-可选参数：
+在顶部连接栏确认地址和端口后点击「连接」。连接成功后可看到实时遥测和当前值；在控制面板发送启动/停止/复位命令（停止和复位需确认）；模拟器运行一段时间后温度超过 40 ℃ 会触发报警，回落到 30 ℃ 以下自动清除。
 
-- `--rate <hz>`：遥测频率，默认 10 Hz；
-- `--seed <n>`：随机噪声种子，默认 1，便于复现；
-- `--log-level <level>`：`debug`、`info`、`warning`、`critical`，默认 `info`；
-- `--port 0`：由系统分配随机端口，启动后向 stdout 打印 `LISTENING <port>`，供集成测试解析。
+## 客户端
+
+| 页面 | 内容 |
+|---|---|
+| 实时监控 | 当前温度/压力/转速/设备状态、最近 200 条遥测、收包与丢弃统计；控制按钮和命令历史（requestId、状态、端到端延迟） |
+| 报警 | 活动报警（raise/clear 实时增删）与历史报警，按等级着色，按 alarmId 去重 |
+| 历史 | 按时间范围分页查询（每页 100/1000 条），导出当前页 UTF-8 BOM CSV |
+| 日志 | `app.*` 分类日志实时显示，可按级别和文本过滤 |
+
+命令行参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--db <path>` | 数据库路径，默认 `QStandardPaths::AppDataLocation/devicescope.db` |
+| `--log-level <level>` | `debug / info / warning / critical`，默认 `info`；`debug` 额外输出报文十六进制（最多 128 字节） |
+
+数据库使用 WAL 模式，写入按 500 行或 1 秒批量单事务提交，启动时删除 7 天前的遥测。日志写入 `AppDataLocation/logs/app.log`，超过 5 MB 滚动并保留 `app.log.1`。
+
+## 模拟器
+
+| 参数 | 说明 |
+|---|---|
+| `--host <address>` | 监听地址，默认 `127.0.0.1` |
+| `--port <port>` | 监听端口，默认 `9000`；`0` 表示随机端口并打印 `LISTENING <port>` |
+| `--rate <hz>` | 遥测频率，默认 10 Hz，范围 1–1000 |
+| `--seed <n>` | 随机噪声种子，默认 1，便于复现 |
+| `--log-level <level>` | 模拟器日志级别，默认 `info` |
+| `--fault <spec>` | 故障注入，可重复使用 |
+
+设备在 Idle 状态下温度恒为 25 ℃、转速为 0；执行 START 后按 20 秒周期在 25±20 ℃ 波动，转速按 7 秒周期在 1500±300 rpm 波动。温度超过 40 ℃ 产生报警，低于 30 ℃ 清除（滞回避免抖动）。
 
 ### 故障注入
 
-`--fault` 可重复使用，所有故障只影响握手完成后的业务帧（HELLO 响应除外），模拟器本身保持运行：
+故障默认只作用于握手完成后的业务帧，HELLO 响应不受影响，模拟器本身不会崩溃：
 
 | 参数 | 现象 |
 |---|---|
@@ -75,27 +115,24 @@ cmake --build --preset linux-release -j
 | `--fault oversize` | 握手后发送一次长度字段超限的报文头，客户端按致命流错误断开 |
 | `--fault alarm=cycle` | 握手后立即产生报警，1 秒后清除 |
 
-示例：`./build/linux-debug/bin/devicescope-simulator --port 0 --rate 50 --fault split=4 --fault crc=3`
-
-模拟器现在按 DeviceScope 协议通信（不再回显任意文本），可用测试套件验证：
+示例：
 
 ```bash
-ctest --preset linux-debug -R simulator --output-on-failure
+./build/linux-debug/bin/devicescope-simulator --port 0 --rate 50 \
+    --fault split=4 --fault crc=3
 ```
 
-启动客户端：
+## 协议
 
-```bash
-./build/linux-debug/bin/devicescope-client
-```
+详细字段与编解码规则见 [docs/protocol.md](docs/protocol.md)，核心约定：
 
-在顶部连接栏确认地址和端口（默认 `127.0.0.1:9000`），点击「连接」。连接成功后状态栏显示设备信息和收包数。数据库默认位于 `QStandardPaths::AppDataLocation/devicescope.db`，可用 `--db <path>` 指定；「历史」页在断开状态下也可查询。
+- 魔数 `0x4453`（`"DS"`），版本 1，所有多字节字段使用大端序；
+- 报文头固定 22 字节：Magic + Version + Type + Flags + RequestId + PayloadLength + HeaderCrc + PayloadCrc；
+- CRC32 使用 IEEE 多项式 `0xEDB88320`，Header CRC 覆盖前 14 字节，Payload CRC 覆盖完整负载；
+- 单包负载上限 1 MiB，超限按致命错误断开；字符串为 `u16 长度 + UTF-8`；
+- 支持 HELLO、HEARTBEAT、TELEMETRY、COMMAND、COMMAND_ACK、ALARM、ERROR 七类消息。
 
-客户端可选参数：
-
-- `--log-level <level>`：`debug`、`info`、`warning`、`critical`，默认 `info`；`debug` 额外输出每帧头部摘要和最多 128 字节的十六进制报文。
-
-日志文件默认位于 `QStandardPaths::AppDataLocation/logs/app.log`，控制台同时输出；文件超过 5 MB 时滚动为 `app.log.1`。「日志」页实时显示 `app.*` 分类日志，可按级别和分类/消息文本过滤。
+`StreamDecoder` 处理半包、粘包、非法魔数重同步、版本不支持、长度超限和 CRC 错误，并统计收包数、坏包数、丢弃字节和缓冲大小。
 
 ## 测试
 
@@ -103,47 +140,83 @@ ctest --preset linux-debug -R simulator --output-on-failure
 ctest --preset linux-debug --output-on-failure
 ```
 
-- `integration`：QProcess 启动真实模拟器，覆盖握手、遥测、命令、超时、断线重连、CRC 错误、拆包、超长包、报警和落库查询；
-- `stability_smoke`：稳定性程序跑 5 秒冒烟，确认 100 Hz 下收包和落库正常。
+| 套件 | 覆盖内容 |
+|---|---|
+| `proto_codec` / `proto_stream` | 编解码往返、边界值、1 字节分片、粘包、坏包重同步、超长包 |
+| `simulator` | 握手、心跳、命令、遥测速率、报警滞回 |
+| `client_network` | 连接循环、ACK 匹配、命令超时、假死检测、自动重连、迟到 ACK |
+| `telemetry_queue` | 有界队列、满时丢弃最旧、并发写入 |
+| `storage` / `history` | 建表与迁移、批量写入、分页查询、CSV |
+| `logging` | 文件滚动、级别过滤、多线程写入 |
+| `integration` | QProcess 启动真实模拟器，覆盖握手、遥测、命令、超时、断线、CRC、拆包、超长包、报警、落库查询 |
+| `stability_smoke` | 100 Hz 运行 5 秒冒烟 |
 
-完整 5 分钟稳定性测试（输出 CSV，不进入默认 CTest）：
+集成测试单独连续运行 10 次全部通过。完整 5 分钟稳定性测试：
 
 ```bash
 ./build/linux-debug/bin/devicescope-stability --seconds 300 --rate 100 --csv stability.csv
 ```
 
-测试环境与实测结果见 [docs/test-report.md](docs/test-report.md)。
+实测（Ubuntu 24.04 / Qt 6.4.2 / g++ 13.3.0）：100.4 Hz 共 29980 条遥测全部落盘，UI 与存储丢弃均为 0，RSS 稳定在约 20.2 MB，无断线重连。原始采样见 [docs/stability.csv](docs/stability.csv)，完整环境与结果见 [docs/test-report.md](docs/test-report.md)。
+
+## 打包
+
+### Linux（DEB）
+
+```bash
+cmake --preset linux-release
+cmake --build --preset linux-release -j
+cpack --preset linux-release
+```
+
+产物为 `build/linux-release/devicescope_0.1.0_amd64.deb`，包含两个可执行文件、桌面入口、README 和协议文档；依赖由 `dpkg-shlibdeps` 自动生成，并补充 SQLite 运行时插件 `libqt6sql6-sqlite`。
+
+```bash
+sudo apt install ./build/linux-release/devicescope_0.1.0_amd64.deb
+devicescope-client
+devicescope-simulator --port 9000
+```
+
+### Windows（ZIP）
+
+在 **Developer PowerShell for VS 2022** 中安装 Qt 6.4.x（MSVC 套件）、CMake 和 Ninja，并设置 `QTDIR`：
+
+```powershell
+$env:QTDIR = "C:\Qt\6.4.2\msvc2019_64"
+cmake --preset windows-release
+cmake --build --preset windows-release
+cpack --preset windows-release
+```
+
+`cpack` 安装阶段调用 `windeployqt` 收集 Qt 运行库和插件，产物为 `build/windows-release/devicescope-0.1.0-windows.zip`，解压后可直接运行 `devicescope-client.exe`。
+
 
 ## 目录结构
 
 ```text
 .
 ├── CMakeLists.txt
-├── CMakePresets.json
-├── cmake/                  # 编译选项等 CMake 模块
-├── proto/                  # 协议库：报文头、CRC32、消息编解码与流式解包
-│   ├── include/devicescope/protocol/
+├── CMakePresets.json        # linux/windows 的 configure/build/test/package 预设
+├── LICENSE
+├── cmake/                   # 编译警告等 CMake 模块
+├── proto/                   # 协议库：常量、CRC32、编解码、流式解包
+├── simulator/               # 设备模拟器与故障注入
+├── client/
 │   └── src/
-├── simulator/              # 设备模拟器（协议服务）
-│   └── src/
-├── client/                 # Qt 客户端
-│   └── src/
-│       ├── app/
-│       ├── core/           # 遥测有界队列、日志分类与文件滚动
-│       ├── network/        # 连接线程、状态机、HELLO 握手
-│       ├── storage/        # SQLite 写入线程与历史只读查询
-│       └── ui/
-└── tests/                  # 单元测试与集成测试
+│       ├── app/             # 入口与命令行参数
+│       ├── core/            # 遥测有界队列、日志分类与滚动
+│       ├── network/         # 网络线程、状态机、请求匹配、重连
+│       ├── storage/         # SQLite 写入线程与历史只读查询
+│       └── ui/              # 主窗口与各页面
+├── tests/                   # 单元、集成、稳定性测试
+├── docs/                    # 协议、测试报告与稳定性原始数据
+├── assets/                  # 架构/时序图（SVG/PNG）与生成脚本
+├── ARCHITECTURE.md          # 线程模型、时序图、状态机
+└── packaging/               # Linux 桌面入口
 ```
 
-## Windows 构建说明
+## 已知限制
 
-步骤 15 会完成 Windows 构建与打包的完整验证。当前阶段只要求：
-
-1. 安装 Qt 6.4+（MSVC 2019/2022 或 MinGW）和 CMake；
-2. 使用 Qt 提供的 CMake 或设置 `CMAKE_PREFIX_PATH` 指向 Qt 安装目录；
-3. 执行与 Linux 相同的 CMake 配置和构建命令。
-
-## 许可
-
-项目代码使用 MIT License。Qt 依赖遵循其 LGPLv3 许可要求。
+- 趋势图和交互式故障控制台未实现；
+- 客户端一次只连接一个设备，不支持多设备并发；
+- SQLite 使用单写入线程，适合单设备场景，未做多设备写入扩展。

@@ -34,8 +34,66 @@ qt_standard_project_setup()
 # 启用 CTest，使 tests/ 中注册的测试可被 ctest 发现和执行
 enable_testing()
 
+# 标准安装目录变量（CMAKE_INSTALL_BINDIR / DATADIR 等），供安装与打包使用
+include(GNUInstallDirs)
+
 # 按依赖顺序构建子模块：协议库 -> 模拟器 -> 客户端 -> 测试
 add_subdirectory(proto)
 add_subdirectory(simulator)
 add_subdirectory(client)
 add_subdirectory(tests)
+
+# ============================================================
+# 安装与打包（步骤 15）
+# ============================================================
+install(FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/README.md
+    ${CMAKE_CURRENT_SOURCE_DIR}/docs/protocol.md
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}
+)
+
+if(UNIX AND NOT APPLE)
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/devicescope.desktop
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+endif()
+
+# Windows：安装后调用 windeployqt 收集 Qt 运行库和平台插件
+if(WIN32)
+    find_program(WINDEPLOYQT_EXECUTABLE windeployqt
+                 HINTS "${QT6_INSTALL_PREFIX}/bin")
+    if(WINDEPLOYQT_EXECUTABLE)
+        install(CODE "
+            foreach(_exe devicescope-client devicescope-simulator)
+                execute_process(
+                    COMMAND \"${WINDEPLOYQT_EXECUTABLE}\" --no-translations
+                            --dir \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\"
+                            \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/\${_exe}.exe\")
+            endforeach()
+        ")
+    else()
+        message(WARNING "windeployqt not found; Windows ZIP will miss Qt runtime DLLs")
+    endif()
+endif()
+
+set(CPACK_PACKAGE_NAME "devicescope")
+set(CPACK_PACKAGE_VENDOR "DeviceScope")
+set(CPACK_PACKAGE_CONTACT "W28139 <2878397214@qq.com>")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "Device monitoring and debugging workstation with a device simulator")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+set(CPACK_PACKAGE_EXECUTABLES "devicescope-client" "DeviceScope")
+
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP")
+    set(CPACK_PACKAGE_FILE_NAME "devicescope-${PROJECT_VERSION}-windows")
+else()
+    set(CPACK_GENERATOR "DEB")
+    set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
+    set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+    set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+    set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6sql6-sqlite")
+    set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+endif()
+
+include(CPack)

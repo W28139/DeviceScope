@@ -38,3 +38,8 @@ devicescope_set_warnings(devicescope_simulator)
 set_target_properties(devicescope_simulator PROPERTIES
     OUTPUT_NAME devicescope-simulator
 )
+
+# 安装到标准 bin 目录，供 CPack 打包
+install(TARGETS devicescope_simulator
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)

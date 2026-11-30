@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DeviceScope
+GenericName=Device Monitoring Workstation
+Comment=Connect to a device simulator, view telemetry, alarms and history
+Exec=devicescope-client
+Terminal=false
+Categories=Utility;Science;
+Keywords=device;monitor;telemetry;
+StartupNotify=true
