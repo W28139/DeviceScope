@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Logging.h"
 #include "network/ConnectionState.h"
 
 #include "devicescope/protocol/Message.h"
@@ -9,6 +10,8 @@
 #include <QtWidgets/QMainWindow>
 
 class QCloseEvent;
+class QComboBox;
+class QDateTimeEdit;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -17,6 +20,7 @@ class QTableWidget;
 class QTimer;
 
 namespace devicescope::client {
+class HistoryRepository;
 class NetworkClient;
 class StorageClient;
 class TelemetryQueue;
@@ -30,6 +34,7 @@ class MainWindow final : public QMainWindow
 
 public:
     explicit MainWindow(const QString &dbPath = QString(), QWidget *parent = nullptr);
+    ~MainWindow() override; // 释放历史查询的只读连接
 
 protected:
     void closeEvent(QCloseEvent *event) override; // 退出前刷空并关闭存储线程
@@ -39,6 +44,8 @@ private:
     void setupUi();                     // 搭建界面骨架（调用下面的 createXxxTab 等）
     QWidget *createRealtimeTab();       // 创建“实时数据”页，返回页面对应 QWidget
     QWidget *createAlarmTab();          // 创建“报警”页：活动报警 + 报警历史
+    QWidget *createHistoryTab();        // 创建“历史”页：时间范围 + 分页 + CSV 导出
+    QWidget *createLogTab();            // 创建“日志”页：实时分类日志 + 级别/文本过滤
 
     // ---------- 交互槽函数 ----------
     void onConnectClicked();            // “连接”按钮：读取 host/port 并请求连接
@@ -70,6 +77,20 @@ private:
     void addActiveAlarmRow(const devicescope::protocol::Alarm &alarm); // 活动报警表新增一行
     void removeActiveAlarmRow(quint32 alarmId);                        // 按 alarmId 移除活动行
     void appendAlarmHistoryRow(const devicescope::protocol::Alarm &alarm); // 历史表追加事件
+
+    // ---------- 历史查询 ----------
+    void onHistoryQueryClicked();       // 按当前条件从第 1 页开始查询
+    void onHistoryPrevClicked();        // 上一页（更新的数据）
+    void onHistoryNextClicked();        // 下一页（更早的数据）
+    void onHistoryExportClicked();      // 导出当前页为 CSV
+    void refreshHistoryPage();          // 按快照范围/页大小/偏移量查询并刷新表格
+    void updateHistoryButtons();        // 根据就绪状态、偏移量和 hasMore 刷新按钮
+
+    // ---------- 日志页 ----------
+    void onLogEntryAdded(const devicescope::client::LogEntry &entry); // 追加一条日志
+    void applyLogFilter();                                            // 按级别/文本隐藏已有行
+    void clearLogView();                                              // 只清空表格，不删文件
+    bool logEntryMatches(const devicescope::client::LogEntry &entry) const;
 
     // ---------- 业务对象（非拥有/外部注入） ----------
     devicescope::client::NetworkClient *m_network = nullptr;   // 网络客户端：连接/断开入口
@@ -115,6 +136,31 @@ private:
     QTableWidget *m_alarmHistoryTable = nullptr;  // 报警历史表
     QHash<quint32, int> m_activeAlarmRows;        // alarmId -> 活动报警行号(用于删除任意警告行)
     QHash<quint32, devicescope::protocol::AlarmState> m_lastAlarmStates; // 去重：alarmId -> 最近状态
+
+    // ---------- 历史查询页控件 ----------
+    devicescope::client::HistoryRepository *m_history = nullptr; // UI 线程只读连接，storageReady 后打开
+    QDateTimeEdit *m_historyFromEdit = nullptr;   // 起始时间
+    QDateTimeEdit *m_historyToEdit = nullptr;     // 结束时间
+    QComboBox *m_historyPageSizeCombo = nullptr;  // 每页 100/1000
+    QPushButton *m_historyQueryButton = nullptr;  // 查询（重置到第 1 页）
+    QPushButton *m_historyPrevButton = nullptr;   // 上一页
+    QPushButton *m_historyNextButton = nullptr;   // 下一页
+    QPushButton *m_historyExportButton = nullptr; // 导出当前页 CSV
+    QLabel *m_historyCountLabel = nullptr;        // 页码与本页行数
+    QTableWidget *m_historyTable = nullptr;       // 查询结果表
+    QVector<devicescope::protocol::Telemetry> m_historyRows; // 当前页数据（导出用）
+    qint64 m_historyFromMs = 0;    // 查询快照：起始时间（UTC 毫秒）
+    qint64 m_historyToMs = 0;      // 查询快照：结束时间（UTC 毫秒）
+    int m_historyOffset = 0;       // 当前页偏移量
+    int m_historyPageSize = 100;   // 当前页大小
+    bool m_historyHasMore = false; // 是否还有下一页
+    bool m_historyQueried = false; // 是否已执行过查询（页大小变化时决定是否重查）
+
+    // ---------- 日志页控件 ----------
+    QTableWidget *m_logTable = nullptr;         // 实时日志（时间/级别/分类/消息）
+    QComboBox *m_logLevelCombo = nullptr;       // 最低级别过滤
+    QLineEdit *m_logFilterEdit = nullptr;       // 分类/消息文本过滤
+    QPushButton *m_logClearButton = nullptr;    // 清空显示
 
     // ---------- 刷新节流 ----------
     QTimer *m_refreshTimer = nullptr;   // 周期性刷新 UI（避免每条数据都更新界面）

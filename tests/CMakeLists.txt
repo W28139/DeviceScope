@@ -106,3 +106,33 @@ target_link_libraries(devicescope_storage_tests
 devicescope_set_warnings(devicescope_storage_tests)
 
 add_test(NAME storage COMMAND devicescope_storage_tests)
+
+# 历史查询测试：分页顺序、时间范围、单页上限与 CSV 输出
+add_executable(devicescope_history_tests
+    test_history.cpp
+)
+
+target_link_libraries(devicescope_history_tests
+    PRIVATE
+        Qt6::Test
+        devicescope_storage
+)
+
+devicescope_set_warnings(devicescope_history_tests)
+
+add_test(NAME history COMMAND devicescope_history_tests)
+
+# 日志测试：文件滚动、分类行写入、级别过滤与多线程写入
+add_executable(devicescope_logging_tests
+    test_logging.cpp
+)
+
+target_link_libraries(devicescope_logging_tests
+    PRIVATE
+        Qt6::Test
+        devicescope_client_core
+)
+
+devicescope_set_warnings(devicescope_logging_tests)
+
+add_test(NAME logging COMMAND devicescope_logging_tests)

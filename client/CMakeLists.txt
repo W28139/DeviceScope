@@ -1,5 +1,7 @@
 # 客户端核心库：网络层，供 UI 和测试共用
 add_library(devicescope_client_core STATIC
+    src/core/Logging.cpp
+    src/core/Logging.h
     src/core/TelemetryQueue.cpp
     src/core/TelemetryQueue.h
     src/network/ConnectionWorker.cpp
@@ -25,6 +27,8 @@ devicescope_set_warnings(devicescope_client_core)
 
 # 存储库：SQLite 持久化，与网络层解耦，便于独立测试
 add_library(devicescope_storage STATIC
+    src/storage/HistoryRepository.cpp
+    src/storage/HistoryRepository.h
     src/storage/StorageClient.cpp
     src/storage/StorageClient.h
     src/storage/StorageWorker.cpp
