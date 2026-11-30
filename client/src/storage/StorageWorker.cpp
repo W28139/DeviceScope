@@ -1,5 +1,6 @@
 #include "storage/StorageWorker.h"
 
+#include "core/Logging.h"
 #include "core/TelemetryQueue.h"
 
 #include <QtCore/QAtomicInt>
@@ -100,7 +101,7 @@ void StorageWorker::setDeviceId(quint16 deviceId)
 void StorageWorker::storeAlarm(const devicescope::protocol::Alarm &alarm)
 {
     if (!m_db.isOpen()) {
-        emit storageError(tr("数据库未打开，无法写入报警"));
+        reportError(tr("数据库未打开，无法写入报警"));
         return;
     }
 
@@ -116,7 +117,7 @@ void StorageWorker::storeAlarm(const devicescope::protocol::Alarm &alarm)
     query.addBindValue(static_cast<int>(alarm.state));
     query.addBindValue(alarm.message);
     if (!query.exec()) {
-        emit storageError(tr("写入报警失败: %1").arg(query.lastError().text()));
+        reportError(tr("写入报警失败: %1").arg(query.lastError().text()));
     }
 }
 
@@ -125,7 +126,7 @@ void StorageWorker::storeCommand(quint32 requestId, int commandType, int result,
                                  qint64 latencyMs, const QString &message)
 {
     if (!m_db.isOpen()) {
-        emit storageError(tr("数据库未打开，无法写入命令"));
+        reportError(tr("数据库未打开，无法写入命令"));
         return;
     }
 
@@ -141,8 +142,15 @@ void StorageWorker::storeCommand(quint32 requestId, int commandType, int result,
     query.addBindValue(latencyMs >= 0 ? QVariant(latencyMs) : QVariant());
     query.addBindValue(message);
     if (!query.exec()) {
-        emit storageError(tr("写入命令失败: %1").arg(query.lastError().text()));
+        reportError(tr("写入命令失败: %1").arg(query.lastError().text()));
     }
+}
+
+// 写日志与发信号保持同一条消息，避免两处文本不一致。
+void StorageWorker::reportError(const QString &message)
+{
+    qCWarning(lcDb) << message;
+    emit storageError(message);
 }
 
 // 定时取数：达到 500 行或已积压 1 秒就提交一个事务。
@@ -183,13 +191,13 @@ bool StorageWorker::flushBuffer()
         return true;
     }
     if (!m_db.isOpen()) {
-        emit storageError(tr("数据库未打开，无法写入遥测"));
+        reportError(tr("数据库未打开，无法写入遥测"));
         m_buffer.clear();
         return false;
     }
 
     if (!m_db.transaction()) {
-        emit storageError(tr("开启写入事务失败: %1").arg(m_db.lastError().text()));
+        reportError(tr("开启写入事务失败: %1").arg(m_db.lastError().text()));
         m_buffer.clear();
         return false;
     }
@@ -208,7 +216,7 @@ bool StorageWorker::flushBuffer()
             query.addBindValue(sample.rpm);
             query.addBindValue(static_cast<int>(sample.deviceState));
             if (!query.exec()) {
-                emit storageError(tr("写入遥测失败: %1").arg(query.lastError().text()));
+                reportError(tr("写入遥测失败: %1").arg(query.lastError().text()));
                 ok = false;
                 break;
             }
@@ -217,7 +225,7 @@ bool StorageWorker::flushBuffer()
 
     if (!ok || !m_db.commit()) {
         if (ok) {
-            emit storageError(tr("提交遥测事务失败: %1").arg(m_db.lastError().text()));
+            reportError(tr("提交遥测事务失败: %1").arg(m_db.lastError().text()));
         }
         m_db.rollback();
         m_buffer.clear();
@@ -237,14 +245,14 @@ bool StorageWorker::openDatabase(const QString &dbPath)
 {
     // 1. 驱动检查：没编进 SQLite 驱动就直接失败，避免后面报奇怪的错误
     if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QSQLITE"))) {
-        emit storageError(tr("SQLite 驱动不可用"));
+        reportError(tr("SQLite 驱动不可用"));
         return false;
     }
 
     // 2. 确保数据库所在目录存在（AppDataLocation 首次运行时可能不存在）
     const QFileInfo info(dbPath);
     if (!QDir().mkpath(info.absolutePath())) {
-        emit storageError(tr("无法创建数据库目录: %1").arg(info.absolutePath()));
+        reportError(tr("无法创建数据库目录: %1").arg(info.absolutePath()));
         return false;
     }
 
@@ -254,7 +262,7 @@ bool StorageWorker::openDatabase(const QString &dbPath)
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
     m_db.setDatabaseName(dbPath);
     if (!m_db.open()) {
-        emit storageError(tr("打开数据库失败: %1").arg(m_db.lastError().text()));
+        reportError(tr("打开数据库失败: %1").arg(m_db.lastError().text()));
         closeDatabase();           // 已注册的连接要清掉，防止泄漏
         return false;
     }
@@ -272,10 +280,11 @@ bool StorageWorker::openDatabase(const QString &dbPath)
         }
     }
     if (!pragmaError.isEmpty()) {
-        emit storageError(tr("设置数据库参数失败: %1").arg(pragmaError));
+        reportError(tr("设置数据库参数失败: %1").arg(pragmaError));
         closeDatabase();           // PRAGMA 失败同样要清理连接
         return false;
     }
+    qCInfo(lcDb) << "database opened:" << dbPath;
     return true;
 }
 
@@ -287,9 +296,9 @@ bool StorageWorker::migrate()
 
     // 库比程序还新：可能是高版本程序写的库，拒绝打开
     if (version > kSchemaVersion) {
-        emit storageError(tr("数据库版本 %1 高于程序支持的 %2")
-                              .arg(version)
-                              .arg(kSchemaVersion));
+        reportError(tr("数据库版本 %1 高于程序支持的 %2")
+                        .arg(version)
+                        .arg(kSchemaVersion));
         return false;
     }
     // 已是最新版本，无需迁移
@@ -299,7 +308,7 @@ bool StorageWorker::migrate()
 
     // 所有迁移步骤放进同一个事务，任一步失败就整体回滚
     if (!m_db.transaction()) {
-        emit storageError(tr("开启迁移事务失败: %1").arg(m_db.lastError().text()));
+        reportError(tr("开启迁移事务失败: %1").arg(m_db.lastError().text()));
         return false;
     }
 
@@ -312,7 +321,7 @@ bool StorageWorker::migrate()
             break;
         default:
             // 理论上不该走到：kSchemaVersion 提高了但没写对应迁移函数
-            emit storageError(tr("缺少到版本 %1 的迁移").arg(target));
+            reportError(tr("缺少到版本 %1 的迁移").arg(target));
             ok = false;
             break;
         }
@@ -322,7 +331,7 @@ bool StorageWorker::migrate()
     if (!ok || !m_db.commit()) {
         if (ok) {
             // 只有“迁移本身成功但 commit 失败”才报提交错误
-            emit storageError(tr("提交迁移事务失败: %1").arg(m_db.lastError().text()));
+            reportError(tr("提交迁移事务失败: %1").arg(m_db.lastError().text()));
         }
         m_db.rollback();
         return false;
@@ -337,7 +346,7 @@ bool StorageWorker::migrateToVersion1()
     QSqlQuery query(m_db);
     for (const char *statement : kSchemaStatements) {
         if (!query.exec(QString::fromLatin1(statement))) {
-            emit storageError(tr("建表失败: %1").arg(query.lastError().text()));
+            reportError(tr("建表失败: %1").arg(query.lastError().text()));
             return false;
         }
     }
@@ -345,7 +354,7 @@ bool StorageWorker::migrateToVersion1()
     // 版本表只保留一行：先清空再写入当前版本 1
     if (!query.exec(QStringLiteral("DELETE FROM schema_version"))
         || !query.exec(QStringLiteral("INSERT INTO schema_version(version) VALUES(1)"))) {
-        emit storageError(tr("写入数据库版本失败: %1").arg(query.lastError().text()));
+        reportError(tr("写入数据库版本失败: %1").arg(query.lastError().text()));
         return false;
     }
     return true;
@@ -356,12 +365,12 @@ bool StorageWorker::applyRetention()
 {
     QSqlQuery query(m_db);
     if (!query.prepare(QStringLiteral("DELETE FROM telemetry WHERE ts < ?"))) {
-        emit storageError(tr("清理过期遥测失败: %1").arg(query.lastError().text()));
+        reportError(tr("清理过期遥测失败: %1").arg(query.lastError().text()));
         return false;
     }
     query.addBindValue(QDateTime::currentMSecsSinceEpoch() - kRetentionMs);
     if (!query.exec()) {
-        emit storageError(tr("清理过期遥测失败: %1").arg(query.lastError().text()));
+        reportError(tr("清理过期遥测失败: %1").arg(query.lastError().text()));
         return false;
     }
     return true;
@@ -410,6 +419,7 @@ void StorageWorker::flushAndClose()
     }
     flushBuffer();
 
+    qCInfo(lcDb) << "storage closed";
     closeDatabase();
     QThread::currentThread()->quit();
 }

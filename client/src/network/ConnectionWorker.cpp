@@ -1,5 +1,6 @@
 #include "network/ConnectionWorker.h"
 
+#include "core/Logging.h"
 #include "core/TelemetryQueue.h"
 #include "devicescope/protocol/Codec.h"
 #include "devicescope/protocol/Message.h"
@@ -21,6 +22,27 @@ constexpr int kHeartbeatIntervalMs = 2000;  // 心跳发送间隔
 constexpr qint64 kLinkTimeoutMs = 6000;     // 超过该时间没有收到任何报文视为假死
 constexpr qint64 kStableConnectionMs = 10000; // 连接稳定该时间后重置重连退避
 constexpr int kReconnectBackoffMs[] = {1000, 2000, 4000, 8000, 16000, 30000};
+
+const char *messageTypeName(MessageType type)
+{
+    switch (type) {
+    case MessageType::Hello:
+        return "HELLO";
+    case MessageType::Heartbeat:
+        return "HEARTBEAT";
+    case MessageType::Telemetry:
+        return "TELEMETRY";
+    case MessageType::Command:
+        return "COMMAND";
+    case MessageType::CommandAck:
+        return "COMMAND_ACK";
+    case MessageType::Alarm:
+        return "ALARM";
+    case MessageType::Error:
+        return "ERROR";
+    }
+    return "UNKNOWN";
+}
 } // namespace
 
 ConnectionWorker::ConnectionWorker(TelemetryQueue *telemetry,
@@ -82,7 +104,7 @@ void ConnectionWorker::startConnect(bool resetStats)
         return;
     }
 
-    qInfo() << (resetStats ? "connecting to" : "reconnecting to") << m_host << m_port;
+    qCInfo(lcNet) << (resetStats ? "connecting to" : "reconnecting to") << m_host << m_port;
 
     resetSession();  // 清理上一次会话残留；正常情况下已清空，此处保证幂等
     m_helloRequestId = 0;
@@ -99,7 +121,7 @@ void ConnectionWorker::startConnect(bool resetStats)
 // 由UI线程中的信号触发而执行
 void ConnectionWorker::disconnectFromHost()
 {
-    qInfo() << "manual disconnect requested";
+    qCInfo(lcNet) << "manual disconnect requested";
 
     // 标记为“手动断开”，阻止自动重连逻辑被误触发
     m_manualDisconnect = true;
@@ -236,7 +258,7 @@ void ConnectionWorker::setState(ConnectionState state)
 
 void ConnectionWorker::fail(const QString &message)
 {
-    qWarning() << "connection failed:" << message;
+    qCWarning(lcNet) << "connection failed:" << message;
     emit connectionError(message);
     setState(ConnectionState::Error);
     resetSession();
@@ -316,7 +338,8 @@ void ConnectionWorker::scheduleReconnect()
     //    等待期间状态复用 Connecting：这样断开按钮仍走 disconnectFromHost 的
     //    "ConnectingState" 分支，可 abort 并取消这次等待中的重连
     setState(ConnectionState::Connecting);  // 等待期间复用 Connecting，断开按钮可取消
-    qInfo() << "reconnect attempt" << m_reconnectAttempt << "scheduled in" << delayMs << "ms";
+    qCInfo(lcNet) << "reconnect attempt" << m_reconnectAttempt << "scheduled in" << delayMs
+                  << "ms";
     emit reconnectScheduled(m_reconnectAttempt, delayMs);
     // 启动定时器，到点后触发实际的重连（connectToHost + 握手）
     m_reconnectTimer->start(delayMs);
@@ -353,7 +376,7 @@ void ConnectionWorker::handleTelemetry(const DecodedMessage &message)
 
     const auto telemetry = decodeTelemetry(message.payload);
     if (!telemetry.hasValue()) {
-        qWarning() << "TELEMETRY 解析失败";
+        qCWarning(lcProto) << "TELEMETRY 解析失败";
         return;
     }
     if (m_telemetry != nullptr) {
@@ -373,7 +396,7 @@ void ConnectionWorker::handleAlarm(const DecodedMessage &message)
 
     const auto alarm = decodeAlarm(message.payload);
     if (!alarm.hasValue()) {
-        qWarning() << "ALARM 解析失败";
+        qCWarning(lcProto) << "ALARM 解析失败";
         return;
     }
     emit alarmReceived(alarm.value());
@@ -385,7 +408,7 @@ void ConnectionWorker::handleCommandAck(const DecodedMessage &message)
     // 1. 解码 ACK 负载（commandId / result / message 等）
     const auto ack = decodeCommandAck(message.payload);
     if (!ack.hasValue()) {  // 负载已通过 CRC，格式错误只记录并忽略
-        qWarning() << "COMMAND_ACK 解析失败";
+        qCWarning(lcProto) << "COMMAND_ACK 解析失败";
         return;
     }
 
@@ -394,15 +417,15 @@ void ConnectionWorker::handleCommandAck(const DecodedMessage &message)
     const auto it = m_pending.find(requestId);
     if (it == m_pending.end()) {  
         // 找不到：可能是已超时清除、或服务端重复发 ACK，忽略即可
-        qWarning() << "收到未知 requestId 的 COMMAND_ACK:" << requestId;
+        qCWarning(lcProto) << "收到未知 requestId 的 COMMAND_ACK:" << requestId;
         return;
     }
     // 3. 校验 ACK 里的 commandId 是否和当初发出的命令一致
     //    不一致说明协议/服务端有异常，但这里只告警、仍继续处理（宽松策略）
     if (it->commandId != ack.value().commandId) {
-        qWarning() << "COMMAND_ACK 命令不匹配: 期望"
-                   << static_cast<int>(it->commandId) << "实际"
-                   << static_cast<int>(ack.value().commandId);
+        qCWarning(lcProto) << "COMMAND_ACK 命令不匹配: 期望"
+                           << static_cast<int>(it->commandId) << "实际"
+                           << static_cast<int>(ack.value().commandId);
     }
 
     // 4. 用单调时钟计算延迟，然后从 pending 中移除，避免重复匹配
@@ -433,7 +456,7 @@ void ConnectionWorker::scanPending()
         if (now - it->sentAtMs >= kCommandTimeoutMs) {
             const quint32 requestId = it.key();
             it = m_pending.erase(it);
-            qWarning() << "command timed out, requestId" << requestId;
+            qCWarning(lcNet) << "command timed out, requestId" << requestId;
             emit commandTimedOut(requestId);
         } else {
             ++it;
@@ -489,7 +512,7 @@ void ConnectionWorker::sendHeartbeat()
 // 覆盖“已经连上过、然后断开”的主路径
 void ConnectionWorker::onDisconnected()
 {
-    qInfo() << "socket disconnected";
+    qCInfo(lcNet) << "socket disconnected";
 
     // 清理本次会话资源
     resetSession();
@@ -512,6 +535,13 @@ void ConnectionWorker::onSocketError()
 {
     if (m_socket == nullptr) {  // socket 已不存在，没有错误可处理
         return;
+    }
+
+    // 断开过程中对端关闭连接也会触发 errorOccurred，不作为异常记录。
+    if (m_state == ConnectionState::Connecting
+        || m_state == ConnectionState::Handshaking
+        || m_state == ConnectionState::Connected) {
+        qCWarning(lcNet) << "socket error:" << m_socket->errorString();
     }
 
     switch (m_state) {
@@ -538,7 +568,17 @@ void ConnectionWorker::onSocketError()
 
 void ConnectionWorker::onReadyRead()
 {
-    m_decoder.append(m_socket->readAll());  
+    // 原始十六进制转储在chunk中
+    const QByteArray chunk = m_socket->readAll();
+    m_decoder.append(chunk);
+
+    // 完整十六进制只由 --log-level debug 开启，最多记录 128 字节。（记录的是每一次readAll的内容）
+    if (lcProto().isDebugEnabled() && !chunk.isEmpty()) {
+        constexpr qsizetype kHexDumpLimit = 128;
+        const QByteArray head = chunk.left(kHexDumpLimit).toHex(' ');
+        qCDebug(lcProto).noquote() << "rx raw" << chunk.size() << "bytes:" << head
+                                   << (chunk.size() > kHexDumpLimit ? "..." : "");
+    }
 
     DecodedMessage message;
     while (true) {  // 尽可能多解帧，直到半包、出错或需要等待
@@ -547,6 +587,23 @@ void ConnectionWorker::onReadyRead()
             ++m_receivedFrames;  // 累计已接收帧数
             m_lastRx.restart();  // 任何完整报文都算链路存活
             emit statsChanged(m_receivedFrames);  // 通知上层统计变化
+
+            // 针对每一帧，默认只记录头部摘要
+            const QString summary =
+                QStringLiteral("rx %1 flags=%2 req=%3 len=%4")
+                    .arg(QString::fromLatin1(messageTypeName(message.header.type)))
+                    .arg(message.header.flags)
+                    .arg(message.header.requestId)
+                    .arg(message.header.payloadLength);
+            // 遥测/心跳频率高，降到 debug 避免刷屏
+            const bool chatty = message.header.type == MessageType::Telemetry
+                || message.header.type == MessageType::Heartbeat;
+            if (chatty) {
+                qCDebug(lcProto).noquote() << summary;
+            }
+            else {
+                qCInfo(lcProto).noquote() << summary;
+            }
 
             if (m_state == ConnectionState::Handshaking) {  // 仅在握手阶段处理握手相关消息
                 if (message.header.type == MessageType::Error) {  // 对端回了 ERROR，握手失败
@@ -569,8 +626,8 @@ void ConnectionWorker::onReadyRead()
                     m_handshakeDone = true;
                     m_reconnectActive = false;
                     m_connectedAt.start();
-                    qInfo() << "handshake ok: device" << response.value().deviceId
-                             << response.value().deviceName;
+                    qCInfo(lcNet) << "handshake ok: device" << response.value().deviceId
+                                  << response.value().deviceName;
                     setState(ConnectionState::Connected);  // 握手成功，进入已连接状态
                     emit handshakeSucceeded(response.value().deviceId,  // 上报设备 ID
                                             response.value().deviceName);  // 上报设备名
@@ -586,15 +643,20 @@ void ConnectionWorker::onReadyRead()
         }
 
         if (status == StreamStatus::BadPacket) {  // 坏包已被解码器丢弃/重同步
+            const StreamStats stats = m_decoder.stats();
+            qCWarning(lcProto) << "bad packet discarded, dropped bytes" << stats.droppedBytes
+                               << "buffer" << stats.bufferSize;
             continue;  // 继续尝试解下一帧
         }
         if (status == StreamStatus::NeedMoreData) {  // 半包，缓冲区数据不够
             break;  // 等下一次 readyRead
         }
         if (status == StreamStatus::UnsupportedVersion) {  // 协议版本不支持
+            qCWarning(lcProto) << "unsupported protocol version";
             fail(QStringLiteral("协议版本不支持"));  // 握手/连接失败
             return;
         }
+        qCWarning(lcProto) << "fatal stream error";
         fail(QStringLiteral("协议流错误，连接已断开"));  // 其他致命流错误
         return;
     }

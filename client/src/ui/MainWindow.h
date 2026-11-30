@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Logging.h"
 #include "network/ConnectionState.h"
 
 #include "devicescope/protocol/Message.h"
@@ -44,6 +45,7 @@ private:
     QWidget *createRealtimeTab();       // 创建“实时数据”页，返回页面对应 QWidget
     QWidget *createAlarmTab();          // 创建“报警”页：活动报警 + 报警历史
     QWidget *createHistoryTab();        // 创建“历史”页：时间范围 + 分页 + CSV 导出
+    QWidget *createLogTab();            // 创建“日志”页：实时分类日志 + 级别/文本过滤
 
     // ---------- 交互槽函数 ----------
     void onConnectClicked();            // “连接”按钮：读取 host/port 并请求连接
@@ -83,6 +85,12 @@ private:
     void onHistoryExportClicked();      // 导出当前页为 CSV
     void refreshHistoryPage();          // 按快照范围/页大小/偏移量查询并刷新表格
     void updateHistoryButtons();        // 根据就绪状态、偏移量和 hasMore 刷新按钮
+
+    // ---------- 日志页 ----------
+    void onLogEntryAdded(const devicescope::client::LogEntry &entry); // 追加一条日志
+    void applyLogFilter();                                            // 按级别/文本隐藏已有行
+    void clearLogView();                                              // 只清空表格，不删文件
+    bool logEntryMatches(const devicescope::client::LogEntry &entry) const;
 
     // ---------- 业务对象（非拥有/外部注入） ----------
     devicescope::client::NetworkClient *m_network = nullptr;   // 网络客户端：连接/断开入口
@@ -147,6 +155,12 @@ private:
     int m_historyPageSize = 100;   // 当前页大小
     bool m_historyHasMore = false; // 是否还有下一页
     bool m_historyQueried = false; // 是否已执行过查询（页大小变化时决定是否重查）
+
+    // ---------- 日志页控件 ----------
+    QTableWidget *m_logTable = nullptr;         // 实时日志（时间/级别/分类/消息）
+    QComboBox *m_logLevelCombo = nullptr;       // 最低级别过滤
+    QLineEdit *m_logFilterEdit = nullptr;       // 分类/消息文本过滤
+    QPushButton *m_logClearButton = nullptr;    // 清空显示
 
     // ---------- 刷新节流 ----------
     QTimer *m_refreshTimer = nullptr;   // 周期性刷新 UI（避免每条数据都更新界面）

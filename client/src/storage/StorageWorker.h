@@ -44,6 +44,7 @@ private:
     void onTick();                            // 定时从队列取数据，满足条件时提交
     void drainQueue(int maxSamples);          // 取出队列数据追加到缓冲
     bool flushBuffer();                       // 单事务写入缓冲区的全部遥测
+    void reportError(const QString &message); // 同时写 app.db 日志并通知 UI
 
     TelemetryQueue *m_telemetry = nullptr;    // 存储专用队列，由 NetworkClient 持有
     QTimer *m_flushTimer = nullptr;           // 100 ms 取数定时器，运行在存储线程

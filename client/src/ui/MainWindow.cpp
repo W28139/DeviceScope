@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 
+#include "core/Logging.h"
 #include "core/TelemetryQueue.h"
 #include "network/NetworkClient.h"
 #include "storage/HistoryRepository.h"
@@ -35,11 +36,16 @@
 
 using devicescope::client::CommandResultCode;
 using devicescope::client::ConnectionState;
+using devicescope::client::LogEntry;
+using devicescope::client::LogHub;
+using devicescope::client::LogLevel;
 using devicescope::client::HistoryPage;
 using devicescope::client::HistoryQuery;
 using devicescope::client::HistoryRepository;
 using devicescope::client::NetworkClient;
 using devicescope::client::StorageClient;
+using devicescope::client::lcDb;
+using devicescope::client::lcUi;
 using devicescope::protocol::AckResult;
 using devicescope::protocol::Telemetry;
 
@@ -51,6 +57,22 @@ constexpr int kMaxRows = 200;            // 表格保留的最近遥测条数
 constexpr int kMaxCommandRows = 200;     // 命令历史最多保留的条数
 constexpr qint64 kCommandTimeoutMs = 3000; // 与网络层默认命令超时保持一致，仅用于文案
 constexpr int kMaxAlarmHistoryRows = 500; // 报警历史最多保留的条数
+constexpr int kMaxLogRows = 2000;         // 日志页最多保留的条数
+
+QString logLevelText(LogLevel level)
+{
+    switch (level) {
+    case LogLevel::Debug:
+        return QObject::tr("调试");
+    case LogLevel::Info:
+        return QObject::tr("信息");
+    case LogLevel::Warning:
+        return QObject::tr("警告");
+    case LogLevel::Critical:
+        return QObject::tr("严重");
+    }
+    return QObject::tr("信息");
+}
 
 // 把状态字段转为文字，方便显示
 QString deviceStateText(devicescope::protocol::DeviceState state)
@@ -215,13 +237,13 @@ MainWindow::MainWindow(const QString &dbPath, QWidget *parent)
     // 存储线程报告“数据库已就绪”后，在 UI 线程为历史查询单独开一个只读连接
     connect(m_storage, &StorageClient::storageReady, this,
             [this](const QString &path) {
-                qInfo() << "storage ready:" << path;
+                qCInfo(lcDb) << "storage ready:" << path;
 
                 // 历史查询使用 UI 线程的独立只读连接；失败只禁用历史页。
                 auto *history = new HistoryRepository(path);
                 QString error;
                 if (!history->open(&error)) {
-                    qWarning() << "history open failed:" << error;
+                    qCWarning(lcDb) << "history open failed:" << error;
                     statusBar()->showMessage(tr("历史查询不可用: %1").arg(error), 5000);
                     delete history;
                     return; // 不设置 m_history，历史按钮保持禁用
@@ -231,7 +253,7 @@ MainWindow::MainWindow(const QString &dbPath, QWidget *parent)
             });
     connect(m_storage, &StorageClient::storageError, this,
             [this](const QString &message) {
-                qWarning() << "storage error:" << message;
+                qCWarning(lcDb) << "storage error:" << message;
                 statusBar()->showMessage(message);
             });
     connect(m_storage, &StorageClient::statsChanged, this,
@@ -296,18 +318,12 @@ void MainWindow::setupUi()
     barLayout->addWidget(m_stateLabel);
     layout->addWidget(connectionBar);
 
-    // 中部标签页：实时监控、报警、历史已实现，日志在步骤 12 填充
+    // 中部标签页：实时监控、报警、历史、日志
     auto *tabs = new QTabWidget(central);
     tabs->addTab(createRealtimeTab(), tr("实时监控"));
     tabs->addTab(createAlarmTab(), tr("报警"));
     tabs->addTab(createHistoryTab(), tr("历史"));
-
-    const auto addPlaceholder = [tabs](const QString &title, const QString &text) {
-        auto *label = new QLabel(text, tabs);
-        label->setAlignment(Qt::AlignCenter);
-        tabs->addTab(label, title);
-    };
-    addPlaceholder(tr("日志"), tr("步骤 12 实现"));
+    tabs->addTab(createLogTab(), tr("日志"));
     layout->addWidget(tabs, 1);
 
     setCentralWidget(central);
@@ -553,6 +569,133 @@ QWidget *MainWindow::createHistoryTab()
     });
 
     return tab;
+}
+
+// 日志页：展示 LogHub 实时推送的 app.* 日志，支持级别与文本过滤。
+QWidget *MainWindow::createLogTab()
+{
+    auto *tab = new QWidget;
+
+    // ---------- 过滤栏 ----------
+    auto *controls = new QHBoxLayout;
+    controls->addWidget(new QLabel(tr("级别"), tab));
+
+    m_logLevelCombo = new QComboBox(tab);
+    m_logLevelCombo->addItem(tr("全部"), -1);
+    m_logLevelCombo->addItem(tr("调试"), static_cast<int>(LogLevel::Debug));
+    m_logLevelCombo->addItem(tr("信息"), static_cast<int>(LogLevel::Info));
+    m_logLevelCombo->addItem(tr("警告"), static_cast<int>(LogLevel::Warning));
+    m_logLevelCombo->addItem(tr("严重"), static_cast<int>(LogLevel::Critical));
+    m_logLevelCombo->setCurrentIndex(m_logLevelCombo->findData(static_cast<int>(LogLevel::Info)));
+    controls->addWidget(m_logLevelCombo);
+
+    m_logFilterEdit = new QLineEdit(tab);
+    m_logFilterEdit->setPlaceholderText(tr("按分类或消息过滤"));
+    controls->addWidget(m_logFilterEdit, 1);
+
+    m_logClearButton = new QPushButton(tr("清空"), tab);
+    controls->addWidget(m_logClearButton);
+
+    // ---------- 日志表格 ----------
+    m_logTable = new QTableWidget(0, 4, tab);
+    m_logTable->setHorizontalHeaderLabels(
+        {tr("时间"), tr("级别"), tr("分类"), tr("消息")});
+    m_logTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_logTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_logTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_logTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    m_logTable->horizontalHeader()->setHighlightSections(false);
+    m_logTable->verticalHeader()->setVisible(false);
+    m_logTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_logTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_logTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_logTable->setAlternatingRowColors(true);
+    m_logTable->setShowGrid(false);
+
+    auto *layout = new QVBoxLayout(tab);
+    layout->addLayout(controls);
+    layout->addWidget(m_logTable, 1);
+
+    // ---------- 信号连接 ----------
+    // 过滤变化时重新遍历已有行，历史日志也能立即隐藏/显示。
+    connect(m_logLevelCombo, &QComboBox::currentIndexChanged, this,
+            &MainWindow::applyLogFilter);
+    connect(m_logFilterEdit, &QLineEdit::textChanged, this, &MainWindow::applyLogFilter);
+    connect(m_logClearButton, &QPushButton::clicked, this, &MainWindow::clearLogView);
+    connect(LogHub::instance(), &LogHub::entryAdded, this, &MainWindow::onLogEntryAdded);
+
+    return tab;
+}
+
+void MainWindow::onLogEntryAdded(const LogEntry &entry)
+{
+    if (m_logTable == nullptr) {
+        return;
+    }
+    // 超过上限先删最旧一行，保证表格不会无限增长
+    if (m_logTable->rowCount() >= kMaxLogRows) {
+        m_logTable->removeRow(0);
+    }
+
+    // 在末尾插入新行，写入 时间/级别/分类/消息 四列
+    const int row = m_logTable->rowCount();
+    m_logTable->insertRow(row);
+    m_logTable->setItem(row, 0, new QTableWidgetItem(entry.time));
+
+    auto *levelItem = new QTableWidgetItem(logLevelText(entry.level));
+    levelItem->setData(Qt::UserRole, static_cast<int>(entry.level)); // 存原始级别，供过滤时读回
+    m_logTable->setItem(row, 1, levelItem);
+
+    m_logTable->setItem(row, 2, new QTableWidgetItem(entry.category));
+    m_logTable->setItem(row, 3, new QTableWidgetItem(entry.message));
+
+    // 按当前过滤条件决定该行是否显示；显示时自动滚到底部
+    const bool visible = logEntryMatches(entry);
+    m_logTable->setRowHidden(row, !visible);
+    if (visible) {
+        m_logTable->scrollToBottom();
+    }
+}
+
+bool MainWindow::logEntryMatches(const LogEntry &entry) const
+{
+    // 级别过滤：低于所选最小级别的隐藏
+    const int minLevel = m_logLevelCombo->currentData().toInt();
+    if (minLevel >= 0 && static_cast<int>(entry.level) < minLevel) {
+        return false;
+    }
+
+    // 关键字过滤：空则全部通过，否则分类或消息包含即匹配（忽略大小写）
+    const QString text = m_logFilterEdit->text().trimmed();
+    if (text.isEmpty()) {
+        return true;
+    }
+    return entry.category.contains(text, Qt::CaseInsensitive)
+        || entry.message.contains(text, Qt::CaseInsensitive);
+}
+
+void MainWindow::applyLogFilter()
+{
+    if (m_logTable == nullptr) {
+        return;
+    }
+    // 遍历已有行，从表格里还原 LogEntry，重新计算可见性
+    for (int row = 0; row < m_logTable->rowCount(); ++row) {
+        LogEntry entry;
+        entry.level = static_cast<LogLevel>(
+            m_logTable->item(row, 1)->data(Qt::UserRole).toInt());
+        entry.category = m_logTable->item(row, 2)->text();
+        entry.message = m_logTable->item(row, 3)->text();
+        m_logTable->setRowHidden(row, !logEntryMatches(entry));
+    }
+}
+
+void MainWindow::clearLogView()
+{
+    // 清空所有行
+    if (m_logTable != nullptr) {
+        m_logTable->setRowCount(0);
+    }
 }
 
 // 点击"查询"：取时间区间快照 → 重置分页 → 刷新第一页
@@ -1056,8 +1199,8 @@ void MainWindow::onAlarmReceived(const devicescope::protocol::Alarm &alarm)
     // 产生Alarm的时间
     if (alarm.state == AlarmState::Raised) {
         addActiveAlarmRow(alarm);  // 触发：加入活动列表
-        qInfo() << "alarm raised: id" << alarm.alarmId << "code" << alarm.code
-                << alarm.message;
+        qCInfo(lcUi) << "alarm raised: id" << alarm.alarmId << "code" << alarm.code
+                    << alarm.message;
         statusBar()->showMessage(
             tr("报警：%1（代码 %2，%3）")
                 .arg(alarm.message)
@@ -1067,8 +1210,8 @@ void MainWindow::onAlarmReceived(const devicescope::protocol::Alarm &alarm)
     } 
     else {
         removeActiveAlarmRow(alarm.alarmId);  // 解除：从活动列表移除
-        qInfo() << "alarm cleared: id" << alarm.alarmId << "code" << alarm.code
-                << alarm.message;
+        qCInfo(lcUi) << "alarm cleared: id" << alarm.alarmId << "code" << alarm.code
+                    << alarm.message;
         statusBar()->showMessage(tr("报警解除：%1").arg(alarm.message), 5000);
     }
 }
